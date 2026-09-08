@@ -202,15 +202,22 @@ class LoggerNode(Node):
                 list(msg.data[1:5]) + [float('nan')] * 4,
             )
 
+    # Liveness is tracked before the motion gate on purpose.  The CSV header is
+    # written once, from whichever streams look active at that instant, so a
+    # stream held silent until motion starts was absent from the header for the
+    # entire run -- which is why no csv_mode log ever contained IMU columns.
+    # Recording the sample here costs nothing and only decides which columns
+    # exist; the motion gate still holds back both the file and the rows.
+
     def _on_pose_e(self, msg: Float64MultiArray):
         if len(msg.data) < 5:
-            return
-        if self._wait_motion and not self._motion_started:
             return
         now = time.monotonic()
         self._last_pose_e = list(msg.data[:5])
         self._last_pose_e_rx = now
         self._pose_e_times.append(now)
+        if self._wait_motion and not self._motion_started:
+            return
         self._maybe_start_logging()
         if self._logging_ready and self._log_pose_e and not self._synced_stream_mode:
             self._write_pose_row(now)
@@ -218,12 +225,12 @@ class LoggerNode(Node):
     def _on_pose_e_rel(self, msg: Float64MultiArray):
         if len(msg.data) < 9:
             return
-        if self._wait_motion and not self._motion_started:
-            return
         now = time.monotonic()
         self._last_pose_e_rel = list(msg.data[:9])
         self._last_pose_e_rel_rx = now
         self._pose_e_rel_times.append(now)
+        if self._wait_motion and not self._motion_started:
+            return
         self._maybe_start_logging()
         if self._logging_ready and self._log_pose_e_rel and not self._synced_stream_mode:
             self._write_pose_row(now)
@@ -231,12 +238,12 @@ class LoggerNode(Node):
     def _on_imu_raw(self, msg: Float64MultiArray):
         if len(msg.data) < 9:
             return
-        if self._wait_motion and not self._motion_started:
-            return
         now = time.monotonic()
         self._last_imu = list(msg.data[:10])
         self._last_imu_rx = now
         self._imu_times.append(now)
+        if self._wait_motion and not self._motion_started:
+            return
         self._maybe_start_logging()
         if self._logging_ready and self._log_imu and not self._synced_stream_mode:
             self._write_pose_row(now)

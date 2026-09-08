@@ -84,6 +84,8 @@ class CraneDashboardServer(Node):
         self._prev_homed: bool = False
         self.pose_e: Optional[Dict[str, float]] = None
         self.pose_e_rel: Optional[Dict[str, float]] = None
+        self.imu_raw: Optional[Dict[str, float]] = None
+        self._imu_last_rx: float = 0.0
         self.payload: Optional[Dict[str, Any]] = None
         self._camera_jpeg: Optional[bytes] = None
         self.waypoints: List[Dict[str, Any]] = []
@@ -128,6 +130,10 @@ class CraneDashboardServer(Node):
             callback_group=self._cb)
         self.create_subscription(
             Float64MultiArray, '/payload/pose_e_rel', self._on_pose_e_rel,
+            qos_profile_sensor_data,
+            callback_group=self._cb)
+        self.create_subscription(
+            Float64MultiArray, '/payload/imu_raw', self._on_imu_raw,
             qos_profile_sensor_data,
             callback_group=self._cb)
         self.create_subscription(
@@ -289,6 +295,9 @@ class CraneDashboardServer(Node):
                 'pitch_deg', 'roll_deg', 'pitch_count', 'roll_count',
                 'x_rel_m', 'y_rel_m', 'z_rel_m',
                 'vx_rel_m_s', 'vy_rel_m_s', 'vz_rel_m_s',
+                'imu1_gx_dps', 'imu1_gy_dps', 'imu1_gz_dps',
+                'imu2_gx_dps', 'imu2_gy_dps', 'imu2_gz_dps',
+                'imu_packet_age_ms', 'imu_packet_seen',
             ])
             self._csv_log_fp.flush()
         self.get_logger().info(f'CSV mode log started → {path}')
@@ -325,6 +334,7 @@ class CraneDashboardServer(Node):
             g = dict(self.gantry)
             pose_e = dict(self.pose_e) if self.pose_e else {}
             pose_e_rel = dict(self.pose_e_rel) if self.pose_e_rel else {}
+            imu_raw = dict(self.imu_raw) if self.imu_raw else {}
 
         def fval(data: Dict[str, Any], key: str) -> str:
             val = data.get(key, None)
@@ -351,6 +361,14 @@ class CraneDashboardServer(Node):
             fval(pose_e_rel, 'vx_rel_m_s'),
             fval(pose_e_rel, 'vy_rel_m_s'),
             fval(pose_e_rel, 'vz_rel_m_s'),
+            fval(imu_raw, 'imu1_gx_dps'),
+            fval(imu_raw, 'imu1_gy_dps'),
+            fval(imu_raw, 'imu1_gz_dps'),
+            fval(imu_raw, 'imu2_gx_dps'),
+            fval(imu_raw, 'imu2_gy_dps'),
+            fval(imu_raw, 'imu2_gz_dps'),
+            fval(imu_raw, 'packet_age_ms'),
+            fval(imu_raw, 'packet_seen'),
         ]
         with self._csv_log_lock:
             if self._csv_log_writer is None:
@@ -529,6 +547,31 @@ class CraneDashboardServer(Node):
                 'vx_rel_m_s': float(msg.data[6]),
                 'vy_rel_m_s': float(msg.data[7]),
                 'vz_rel_m_s': float(msg.data[8]),
+            }
+
+    def _on_imu_raw(self, msg: Float64MultiArray) -> None:
+        # /payload/imu_raw:
+        # [time, arduino_ms, imu1_gx_dps, imu1_gy_dps, imu1_gz_dps,
+        #  imu2_gx_dps, imu2_gy_dps, imu2_gz_dps, packet_age_ms, packet_seen]
+        # Values are NaN whenever the payload radio has not delivered a packet;
+        # they are still stored and logged so a disconnected pod is visible in
+        # the CSV rather than silently absent.
+        if len(msg.data) < 10:
+            return
+        now = time.monotonic()
+        with self._gantry_lock:
+            self._imu_last_rx = now
+            self.imu_raw = {
+                'time': float(msg.data[0]),
+                'arduino_ms': float(msg.data[1]),
+                'imu1_gx_dps': float(msg.data[2]),
+                'imu1_gy_dps': float(msg.data[3]),
+                'imu1_gz_dps': float(msg.data[4]),
+                'imu2_gx_dps': float(msg.data[5]),
+                'imu2_gy_dps': float(msg.data[6]),
+                'imu2_gz_dps': float(msg.data[7]),
+                'packet_age_ms': float(msg.data[8]),
+                'packet_seen': float(msg.data[9]),
             }
 
     def _on_stack_sync_hz(self, msg: Float64) -> None:

@@ -159,6 +159,9 @@ class EncoderSerialNode(Node):
     self._last_rx_mono = 0.0
     self._serial_lines = 0
     self._parse_errors = 0
+    # One-shot: report which serial format the Arduino is actually sending, so
+    # a missing IMU can be told apart from an IMU whose fields are discarded.
+    self._logged_serial_format = False
     self._prev_rel_t: Optional[float] = None
     self._prev_rel_pos: Optional[Tuple[float, float, float]] = None
     self._prev_rel_vel: Optional[Tuple[float, float, float]] = None
@@ -341,6 +344,24 @@ class EncoderSerialNode(Node):
         with self._lock:
           self._parse_errors += 1
         continue
+
+      if not self._logged_serial_format:
+        self._logged_serial_format = True
+        shape = {
+          3: 'encoder only -- firmware sends no IMU fields',
+          11: 'encoder + gyro(dps) + radio status',
+          13: 'encoder + gyro(dps) + radio status + CRC counters',
+          15: 'legacy encoder + IMU raw counts (dps discarded: no scale factor)',
+          17: 'legacy encoder + IMU raw counts + radio status '
+              '(dps discarded: no scale factor)',
+        }.get(len(parts), 'unrecognised')
+        gyro_state = (
+          'gyro fields are NaN' if all(value != value for value in gyro_dps)
+          else 'gyro fields carry values')
+        self.get_logger().info(
+          f'Serial format: {len(parts)} fields -- {shape}; {gyro_state}; '
+          f'packet_seen={packet_seen}')
+        self.get_logger().info(f'First parsed line: {line}')
 
       with self._lock:
         self._arduino_ms = arduino_ms
