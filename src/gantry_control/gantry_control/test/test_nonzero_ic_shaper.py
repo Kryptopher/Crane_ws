@@ -22,8 +22,10 @@ from adaptive_paper_tdf_player import (
 )
 from nonzero_ic_exciter import ExciteCommand
 from nonzero_ic_shaper import (
+    ActuationDelayModel,
     FreeSwingFrequencyEstimate,
     correct_finite_amplitude_frequency,
+    delay_compensated_profile_events,
     estimate_free_swing_frequency,
     solve_nonzero_ic_shaper,
     solve_robust_nonzero_ic_shaper,
@@ -130,6 +132,368 @@ def test_finite_amplitude_correction_rejects_invalid_inputs(
             amplitude_mm=amplitude_mm,
             rope_length_m=rope_length_m,
         )
+
+
+def test_nonlinearity_gain_defaults_to_the_simple_pendulum():
+    rope_length_m = 0.9017
+    amplitude_mm = 1000.0 * rope_length_m * math.sin(math.radians(17.4))
+
+    corrected = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2235,
+        amplitude_mm=amplitude_mm,
+        rope_length_m=rope_length_m,
+    )
+
+    assert corrected.nonlinearity_gain == 1.0
+    assert corrected.correction_factor == pytest.approx(
+        corrected.simple_pendulum_correction_factor)
+
+
+def test_nonlinearity_gain_scales_only_the_departure_from_unity():
+    rope_length_m = 0.9017
+    amplitude_mm = 1000.0 * rope_length_m * math.sin(math.radians(17.4))
+    gain = 0.0743 / 0.0625
+
+    baseline = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2235,
+        amplitude_mm=amplitude_mm,
+        rope_length_m=rope_length_m,
+    )
+    corrected = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2235,
+        amplitude_mm=amplitude_mm,
+        rope_length_m=rope_length_m,
+        nonlinearity_gain=gain,
+    )
+
+    assert corrected.simple_pendulum_correction_factor == pytest.approx(
+        baseline.simple_pendulum_correction_factor)
+    assert corrected.correction_factor == pytest.approx(
+        1.0 + gain * (baseline.simple_pendulum_correction_factor - 1.0))
+    # The measured coefficient softens more than an ideal point mass, so the
+    # corrected small-angle pole must sit above the simple-pendulum value.
+    assert (
+        corrected.small_angle_omega_rad_s
+        > baseline.small_angle_omega_rad_s
+    )
+
+
+def test_nonlinearity_gain_reaches_the_measured_small_angle_pole():
+    """The 2026-09-01 batch: 3.2235 rad/s fitted at 17.4 deg free swing.
+
+    The residual window of the same runs measured the true small-angle pole
+    directly at 3.2473 rad/s with the cart parked.  The calibrated gain must
+    close that gap far better than the ideal simple-pendulum correction.
+    """
+    rope_length_m = 0.9017
+    amplitude_mm = 1000.0 * rope_length_m * math.sin(math.radians(17.4))
+    measured_small_angle_omega = 3.2473
+
+    ideal = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2235,
+        amplitude_mm=amplitude_mm,
+        rope_length_m=rope_length_m,
+    )
+    calibrated = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2235,
+        amplitude_mm=amplitude_mm,
+        rope_length_m=rope_length_m,
+        nonlinearity_gain=0.0743 / 0.0625,
+    )
+
+    ideal_error = abs(ideal.small_angle_omega_rad_s - measured_small_angle_omega)
+    calibrated_error = abs(
+        calibrated.small_angle_omega_rad_s - measured_small_angle_omega)
+
+    assert calibrated_error < 0.5 * ideal_error
+    assert calibrated_error / measured_small_angle_omega < 1.0e-3
+
+
+def test_measured_angle_reproduces_the_rope_length_path():
+    """The displacement path inverts the length the publisher multiplied in.
+
+    Feeding the angle directly must therefore agree with asin(A/L) whenever
+    the two configured lengths match -- and, unlike that path, must not depend
+    on the length at all.
+    """
+    rope_length_m = 0.9017
+    theta_0 = math.radians(18.35)
+    amplitude_mm = 1000.0 * rope_length_m * math.sin(theta_0)
+
+    via_length = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2462,
+        amplitude_mm=amplitude_mm,
+        rope_length_m=rope_length_m,
+        nonlinearity_gain=1.14,
+    )
+    via_angle = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2462,
+        nonlinearity_gain=1.14,
+        amplitude_angle_rad=theta_0,
+    )
+
+    assert via_angle.amplitude_angle_rad == pytest.approx(theta_0)
+    assert via_angle.small_angle_omega_rad_s == pytest.approx(
+        via_length.small_angle_omega_rad_s, rel=1e-12)
+
+
+@pytest.mark.parametrize('rope_length_m', [0.60, 0.9017, 1.40])
+def test_measured_angle_path_ignores_rope_length(rope_length_m):
+    """A stale or mismatched length cannot bias the angle-based correction."""
+    corrected = correct_finite_amplitude_frequency(
+        finite_amplitude_omega_rad_s=3.2462,
+        amplitude_mm=123.0,
+        rope_length_m=rope_length_m,
+        nonlinearity_gain=1.14,
+        amplitude_angle_rad=math.radians(18.35),
+    )
+
+    assert corrected.small_angle_omega_rad_s == pytest.approx(3.2701, abs=1e-4)
+
+
+def test_correction_requires_an_amplitude_source():
+    with pytest.raises(ValueError, match='amplitude_angle_rad'):
+        correct_finite_amplitude_frequency(finite_amplitude_omega_rad_s=3.27)
+
+
+@pytest.mark.parametrize('angle_rad', [float('nan'), 0.5 * math.pi, 2.0])
+def test_correction_rejects_invalid_measured_angle(angle_rad):
+    with pytest.raises(ValueError):
+        correct_finite_amplitude_frequency(
+            finite_amplitude_omega_rad_s=3.27,
+            amplitude_angle_rad=angle_rad,
+        )
+
+
+@pytest.mark.parametrize('gain', [float('nan'), -0.1])
+def test_finite_amplitude_correction_rejects_invalid_gain(gain):
+    with pytest.raises(ValueError):
+        correct_finite_amplitude_frequency(
+            finite_amplitude_omega_rad_s=3.27,
+            amplitude_mm=100.0,
+            rope_length_m=0.9017,
+            nonlinearity_gain=gain,
+        )
+
+
+def test_actuation_delay_model_is_affine_in_the_velocity_step():
+    model = ActuationDelayModel(intercept_ms=8.73, slope_ms_per_m_s=8.725)
+
+    assert model.delay_ms(0.0) == pytest.approx(8.73)
+    assert model.delay_ms(1000.0) == pytest.approx(8.73 + 8.725)
+    # Direction of the step must not matter, only its magnitude.
+    assert model.delay_ms(-700.0) == pytest.approx(model.delay_ms(700.0))
+
+
+@pytest.mark.parametrize(
+    ('intercept_ms', 'slope_ms_per_m_s'),
+    [(-1.0, 8.725), (8.73, -1.0), (float('nan'), 8.725)],
+)
+def test_actuation_delay_model_rejects_invalid_parameters(
+    intercept_ms,
+    slope_ms_per_m_s,
+):
+    with pytest.raises(ValueError):
+        ActuationDelayModel(
+            intercept_ms=intercept_ms,
+            slope_ms_per_m_s=slope_ms_per_m_s,
+        )
+
+
+def test_delay_compensation_shortens_the_stretched_impulse_spacing():
+    """A small opening step followed by a large one is the diagnosed case.
+
+    The 700 mm/s step reaches the motor later than the 58 mm/s step, so the
+    realised impulse spacing is stretched.  Compensation must pull the large
+    step earlier while leaving the first knot at the service-required zero.
+    """
+    model = ActuationDelayModel(intercept_ms=8.73, slope_ms_per_m_s=8.725)
+    events = ((0.0, 58.0), (1.1985, 700.0), (1.4286, 641.9), (2.6271, 0.0))
+
+    compensated, advances_ms = delay_compensated_profile_events(events, model)
+
+    assert compensated[0][0] == pytest.approx(0.0)
+    assert advances_ms[0] == pytest.approx(0.0)
+    # Velocities are untouched; only the knot times move.
+    assert [knot[1] for knot in compensated] == [knot[1] for knot in events]
+    # The 58 -> 700 mm/s step is delayed ~5.6 ms more than the opening step.
+    expected_advance_ms = (
+        model.delay_ms(700.0 - 58.0) - model.delay_ms(58.0)
+    )
+    assert advances_ms[1] == pytest.approx(expected_advance_ms)
+    assert expected_advance_ms > 0.0
+    assert compensated[1][0] < events[1][0]
+    # Spacing between the opening pair shrinks by exactly that differential.
+    nominal_spacing = events[1][0] - events[0][0]
+    realised_spacing = compensated[1][0] - compensated[0][0]
+    assert nominal_spacing - realised_spacing == pytest.approx(
+        1.0e-3 * expected_advance_ms)
+
+
+def test_delay_compensation_is_identity_for_equal_steps():
+    """A delay common to every switch shifts time only, so nothing moves."""
+    model = ActuationDelayModel(intercept_ms=12.0, slope_ms_per_m_s=0.0)
+    events = ((0.0, 100.0), (0.9, 200.0), (1.8, 100.0), (2.7, 0.0))
+
+    compensated, advances_ms = delay_compensated_profile_events(events, model)
+
+    for original, adjusted in zip(events, compensated):
+        assert adjusted[0] == pytest.approx(original[0])
+    assert all(advance == pytest.approx(0.0) for advance in advances_ms)
+
+
+def test_delay_compensation_rejects_reordered_knots():
+    model = ActuationDelayModel(intercept_ms=0.0, slope_ms_per_m_s=90.0)
+    # 1 ms apart, but the second step is 700 mm/s larger and so ~63 ms later.
+    events = ((0.0, 10.0), (0.001, 700.0), (1.0, 0.0))
+
+    with pytest.raises(ValueError, match='reordered'):
+        delay_compensated_profile_events(events, model)
+
+
+def test_delay_compensation_rejects_empty_and_nonfinite_profiles():
+    model = ActuationDelayModel()
+
+    with pytest.raises(ValueError):
+        delay_compensated_profile_events((), model)
+    with pytest.raises(ValueError):
+        delay_compensated_profile_events(((0.0, float('nan')),), model)
+
+
+def _arming_player(delay_compensation, profile_events):
+    """Minimal stand-in exercising ``_arm_controller_timed_profile``."""
+    sent = {}
+
+    class Client:
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            sent['request'] = request
+            return object()
+
+    class Clock:
+        def now(self):
+            return SimpleNamespace(nanoseconds=1_000_000_000)
+
+    player = SimpleNamespace(
+        schedule=SimpleNamespace(A0=0.5, A1=0.5, T=0.9608),
+        timed_profile_cli=Client(),
+        nonzero_ic_profile_events=profile_events,
+        direction=1.0,
+        vmax_abs_mm_s=700.0,
+        tf=1.5714,
+        payload_clock_offset_s=0.0,
+        latest_payload_queue_delay_ms=1.0,
+        args=SimpleNamespace(
+            axis='x',
+            timed_profile_delay_compensation=delay_compensation,
+            timed_profile_delay_intercept_ms=8.73,
+            timed_profile_delay_slope_ms_per_m_s=8.725,
+        ),
+        get_logger=lambda: _RecordingLogger(),
+        get_clock=lambda: Clock(),
+    )
+    return player, sent
+
+
+def test_arming_applies_delay_compensation_to_the_sent_profile():
+    events = ((0.0, 58.0), (1.1985, 700.0), (1.4286, 641.9), (2.6271, 0.0))
+    player, sent = _arming_player(True, events)
+
+    AdaptivePaperTdfPlayer._arm_controller_timed_profile(
+        player,
+        start_wall=time.monotonic() + 1.0,
+        fitted_peak_wall=time.monotonic() + 1.0,
+    )
+
+    request = sent['request']
+    model = ActuationDelayModel(intercept_ms=8.73, slope_ms_per_m_s=8.725)
+    expected, advances_ms = delay_compensated_profile_events(events, model)
+
+    assert request.time_s[0] == pytest.approx(0.0)
+    assert request.time_s == pytest.approx([knot[0] for knot in expected])
+    assert request.vx_mm_s == pytest.approx([knot[1] for knot in expected])
+    assert player.timed_profile_delay_advances_ms == pytest.approx(advances_ms)
+    # The large 58 -> 700 mm/s step must be commanded earlier than nominal.
+    assert request.time_s[1] < events[1][0]
+
+
+def test_arming_without_compensation_sends_the_nominal_profile():
+    events = ((0.0, 58.0), (1.1985, 700.0), (1.4286, 641.9), (2.6271, 0.0))
+    player, sent = _arming_player(False, events)
+
+    AdaptivePaperTdfPlayer._arm_controller_timed_profile(
+        player,
+        start_wall=time.monotonic() + 1.0,
+        fitted_peak_wall=time.monotonic() + 1.0,
+    )
+
+    request = sent['request']
+    assert request.time_s == pytest.approx([knot[0] for knot in events])
+    assert player.timed_profile_delay_advances_ms is None
+
+
+@pytest.mark.parametrize(
+    ('extra_argv', 'accepted'),
+    [
+        ([], True),
+        (['--timed-profile-delay-compensation'], True),
+        (['--nonzero-ic-nonlinearity-gain', '1.19'], False),
+        (
+            [
+                '--nonzero-ic-nonlinearity-gain', '1.19',
+                '--nonzero-ic-finite-amplitude-correction',
+            ],
+            True,
+        ),
+        (
+            [
+                '--nonzero-ic-nonlinearity-gain', '7.0',
+                '--nonzero-ic-finite-amplitude-correction',
+            ],
+            False,
+        ),
+        (
+            [
+                '--timed-profile-delay-compensation',
+                '--timed-profile-delay-slope-ms-per-m-s', '-1',
+            ],
+            False,
+        ),
+        (
+            [
+                '--timed-profile-delay-compensation',
+                '--timed-profile-delay-intercept-ms', '250',
+            ],
+            False,
+        ),
+        (
+            [
+                '--no-controller-timed-profile',
+                '--timed-profile-delay-compensation',
+            ],
+            False,
+        ),
+        (['--nonzero-ic-angle-identification'], False),
+        (
+            [
+                '--nonzero-ic-angle-identification',
+                '--nonzero-ic-finite-amplitude-correction',
+            ],
+            True,
+        ),
+    ],
+)
+def test_check_args_gates_the_new_calibration_flags(
+    monkeypatch,
+    extra_argv,
+    accepted,
+):
+    argv = ['prog', '--profile', 'nonzero-ic', '--axis', 'x'] + extra_argv
+    monkeypatch.setattr(sys, 'argv', argv)
+
+    assert check_args(parse_args()) is accepted
 
 
 def test_actuation_lead_advances_profile_relative_to_fitted_peak():

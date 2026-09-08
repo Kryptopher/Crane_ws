@@ -268,6 +268,88 @@ Thus a damping-aware envelope leaves the frequency essentially unchanged but
 reduces peak-displacement prediction error from about 10.7 mm to about 4.1 mm.
 This is currently the strongest identified estimator improvement.
 
+## Resolved: what the 1.014 frequency scale was actually hiding
+
+Offline analysis on 2026-09-04 decomposed the empirical scale. It is not an
+identification error. Two separate physical effects were being absorbed into
+one multiplicative constant.
+
+Two batches each contain a real shaper-frequency tuning curve, and the rope
+was re-rigged between them, so they are independent tests:
+
+```text
+                                   batch 1 (Sep-1)   batch 2 (Sep-2)
+                                   20deg/1000/v700   16deg/1000/v700
+online ID omega (at ~17 deg)            3.2235            3.2520
++ finite-amplitude softening            3.2457            3.2744
+small-angle omega, measured directly    3.2473            3.2787
++ remaining gap                       +0.72%            +0.48%
+empirically optimal shaper omega    3.2706 +/-0.0011  3.2944 +/-0.0022
+total scale versus raw ID               1.0146            1.0130
+```
+
+The optimal shaper frequency tracks the physical pendulum across the re-rig,
+so the scale is reproducible but the pendulum is not what changed.
+
+**The estimator is sound.** Pooling the 22 sliding-window fits in
+`estimator_check_L0p9017_A05/A10` gives `omega_0 = 3.2719 +/- 0.0006 rad/s`
+with residual RMS 0.0012 rad/s across 6.7-11.8 deg. The post-move residual
+window of every run is itself a small-amplitude free swing with the cart
+parked, so it measures the linear pole directly; it agrees with the
+amplitude-corrected ID window to 0.05-0.13%.
+
+**Piece one is finite-amplitude softening, and the ideal correction slightly
+under-corrects.** Fitting `omega = omega_0 (1 - c theta_0^2)` measured
+`c = 0.0743 +/- 0.0061` against the ideal simple-pendulum `1/16 = 0.0625`
+(about 1.9 sigma). The payload is not a point mass.
+
+**Piece two is a velocity-step-dependent drive delay.** Regressing 100 switch
+events from 25 controller-timed runs:
+
+```text
+tau = 8.73 ms + 8.725 ms per (m/s) of |delta v|      p = 0.004
+  |dv| <  100 mm/s  -> median tau  9.4 ms
+  |dv| 600-800 mm/s -> median tau 17.1 ms
+```
+
+The staircase opens with a small step and follows it with a large one, so the
+large impulse lands about 7 ms later than the small one and the effective
+impulse spacing is stretched. Raising the shaper frequency shortens the
+commanded spacing, which is why it helped by accident. Per batch:
+
+```text
+                gap the tuning curve needs   measured start-pair stretch
+batch 1                       6.89 ms                  +7.02 ms
+batch 2                       4.57 ms                  +4.71 ms
+```
+
+A delay common to every switch is harmless: it translates the profile in time
+without changing travel or cancellation. Only the differential part matters.
+
+## Two calibrated replacements for the empirical scale
+
+Both are off by default, so existing commands are unchanged.
+
+`--nonzero-ic-nonlinearity-gain 1.19` scales the departure of the
+finite-amplitude correction from unity by `c_measured / 0.0625`. It requires
+`--nonzero-ic-finite-amplitude-correction`. This cuts the small-angle-pole
+error from -0.16%/-0.24% to -0.05%/-0.13% on the two batches.
+
+`--timed-profile-delay-compensation` advances each staircase knot by the drive
+delay of its own velocity step, relative to the first knot, using
+`--timed-profile-delay-intercept-ms` (8.73) and
+`--timed-profile-delay-slope-ms-per-m-s` (8.725). It requires
+`--controller-timed-profile`, refuses to reorder knots, and logs the applied
+per-knot advance to `timed_profile_delay_advances_ms` in the run CSV. On the
+recent 58/700 mm/s profile it shortens each impulse pair by 5.10 ms.
+
+Combined, the modelled residual frequency mismatch drops from 1.43%/1.30% to
+about 0.14%/-0.18% without any empirical scale.
+
+**These are model changes validated only offline. No hardware run has used
+them yet.** Note that they are two changes at once; the A/B below should
+separate them.
+
 ## Why the prediction horizon was long
 
 The robust optimization currently requires
@@ -290,14 +372,18 @@ global empirical frequency scale.
    decaying envelope and overpredicts a future peak.
 2. **Overly conservative robust lead:** a 120 ms optimization is protected by
    a fixed 750 ms minimum, which can force prediction a full extra cycle ahead.
-3. **Frequency interpretation:** the free-swing estimator returns the
-   finite-amplitude fundamental, while the linear shaper expects a linearized
-   model pole. Nonlinear correction is physically justified; a universal
-   multiplicative scale is not yet justified across rope lengths/amplitudes.
-4. **Residual scale advantage not fully explained:** scale 1.014 remains the
-   best historical result. Timestamp repair explains part, but not all, of the
-   difference. Differential motor transition dynamics and model mismatch
-   remain possible; a single common actuator delay is not supported.
+3. **Frequency interpretation:** resolved offline on 2026-09-04 and now
+   addressed by `--nonzero-ic-nonlinearity-gain`. The estimator returns the
+   finite-amplitude fundamental correctly; the measured softening coefficient
+   is 0.0743 rather than the ideal 0.0625. Still unvalidated on hardware, and
+   the coefficient is measured at only one rope length.
+4. **Residual scale advantage explained:** the leftover 0.5-0.7% is a
+   velocity-step-dependent drive delay that stretches impulse spacing by
+   4.6-7.0 ms, now addressed by `--timed-profile-delay-compensation`. A single
+   *common* actuator delay is still not supported and is not what this models.
+   The affine delay coefficients are fitted from timing-audit events with
+   r = 0.28; the binned medians are the stronger evidence, and the model
+   should be refitted as more runs accumulate.
 5. **Single-mode model:** measured high-frequency/second-mode content appears
    after acceleration changes. It should remain in plots, but it should be
    separated spectrally from the fundamental residual metric.
@@ -333,12 +419,60 @@ global empirical frequency scale.
 8. Only after state-prediction validation, repeat the frequency question using
    plain finite-amplitude omega versus nonlinear-corrected omega. Avoid the
    empirical 1.014 scale during that diagnostic.
+9. Validate the two calibrated replacements one at a time, at fixed rope
+   length, excitation, travel, speed, and robust band, with
+   `--nonzero-ic-shaper-frequency-scale 1.0` throughout:
+   a. baseline, no correction and no compensation;
+   b. `--nonzero-ic-finite-amplitude-correction --nonzero-ic-nonlinearity-gain 1.19`;
+   c. b plus `--timed-profile-delay-compensation`;
+   d. the historical `--nonzero-ic-shaper-frequency-scale 1.014` as the
+      reference to beat.
+   Expect c to approach d without any empirical scale. Confirm from
+   `timed_profile_delay_advances_ms` that the applied advance matches the
+   `motor_area_equivalent_delay_ms` stretch in the same run's timing audit.
+10. Refit the delay model across rope lengths. Piece one is multiplicative but
+    piece two is a fixed time offset, so its equivalent frequency correction
+    must shrink as the period grows. Checked offline on 2026-09-04: over the
+    rope lengths actually tested the effect is small, because the periods only
+    span 880-1029 ms:
+
+    ```text
+    L0756    omega 3.5693   Ts 880 ms   5.1 ms = 0.58%
+    L0.9017  omega 3.2774   Ts 959 ms   5.1 ms = 0.53%
+    L1.048   omega 3.0519   Ts 1029 ms  5.1 ms = 0.50%
+    ```
+
+    So this does **not** explain the L0756 failure, and the earlier draft of
+    this note wrongly claimed it did. A flat scale is still the wrong shape in
+    principle, but over this rope range the distinction is only 0.08
+    percentage points and will be hard to resolve experimentally.
+11. **Unexplained: the short-rope session.** Not a single bad run. Seven runs
+    named `*_L0756_*` sit at 5.3-7.4 deg residual p2p at every frequency scale
+    tried, including no scale at all, so frequency treatment is not the
+    variable. Five later runs in the same session at effectively the same rope
+    (`correctedL0758825`, `effectiveL0779662`) reached 1.1-3.0 deg, so
+    something changed mid-session that the run names do not capture. All of it
+    predates the timestamp repair.
+
+    The operator believes this may have been a one-off rig or setup problem
+    and intends to retest. That is the right call: retest at the short rope
+    with the current post-repair pipeline before treating it as a real
+    frequency-domain effect. Until then, do not use the short-rope numbers as
+    evidence for or against any shaper-frequency policy.
 
 ## Verification status
 
 After the timestamp repair, relevant unit tests passed (135 tests in the
 combined focused run), and `gantry_control` plus `payload_perception` built
 successfully. No hardware motion was initiated by the development agent.
+
+After the 2026-09-04 calibration work, 156 tests pass (135 baseline plus 21
+covering the nonlinearity gain, the affine delay model, differential knot
+compensation, the arming path, and the new argument gating). `gantry_control`
+and `payload_perception` build. `flake8` reports the same 15 pre-existing
+violations as before the change and no new ones. Both new behaviours are
+disabled by default. No hardware motion was initiated by the development
+agent, and neither change has been validated on hardware.
 
 Primary evidence files:
 

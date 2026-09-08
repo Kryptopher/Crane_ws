@@ -64,9 +64,11 @@ from gantry_control.srv import ExecuteTimedProfile, SetMode
 from adaptive_id_player import AdaptiveIdentifier, Estimate
 from nonzero_ic_exciter import BoundedCycleExciter, BoundedExciteConfig
 from nonzero_ic_shaper import (
+    ActuationDelayModel,
     FreeSwingFrequencyEstimate,
     RobustNonzeroIcShaper,
     correct_finite_amplitude_frequency,
+    delay_compensated_profile_events,
     estimate_free_swing_frequency,
     solve_nonzero_ic_shaper,
     solve_robust_nonzero_ic_shaper,
@@ -319,6 +321,8 @@ class AdaptivePaperTdfPlayer(Node):
         self.nonzero_ic_robust_solution: RobustNonzeroIcShaper | None = None
         self.nonzero_ic_profile_events: tuple[tuple[float, float], ...] | None = None
         self.nonzero_ic_swing_samples: list[tuple[float, float]] = []
+        self.nonzero_ic_angle_samples: list[tuple[float, float]] = []
+        self.nonzero_ic_fitted_angle_amplitude_deg: float | None = None
         self.nonzero_ic_frequency_estimate: FreeSwingFrequencyEstimate | None = None
         self._nonzero_ic_fit_executor: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix='nonzero-ic-id')
@@ -336,6 +340,7 @@ class AdaptivePaperTdfPlayer(Node):
         self.timed_profile_peak_payload_time: float | None = None
         self.timed_profile_payload_clock_offset_s: float | None = None
         self.timed_profile_arm_payload_queue_delay_ms: float | None = None
+        self.timed_profile_delay_advances_ms: tuple[float, ...] | None = None
         self.nonzero_ic_measured_command_start: TimedPayloadObservation | None = None
         self.nonzero_ic_measured_peak: TimedPayloadObservation | None = None
         self.timed_profile_request_wall: float | None = None
@@ -633,7 +638,16 @@ class AdaptivePaperTdfPlayer(Node):
                     'sinusoidal fit remains the phase/peak model, while the '
                     'closed-form solver uses the exact simple-pendulum '
                     'small-angle frequency inferred with '
-                    f'L={args.robust_rope_length_m:.4f}m.')
+                    f'L={args.robust_rope_length_m:.4f}m '
+                    f'(nonlinearity gain {args.nonzero_ic_nonlinearity_gain:.4f}).')
+            if args.timed_profile_delay_compensation:
+                self.get_logger().info(
+                    'Drive-delay compensation enabled: staircase knots are '
+                    'advanced by the delay of their own velocity step relative '
+                    'to the first knot, using tau = '
+                    f'{args.timed_profile_delay_intercept_ms:.2f}ms + '
+                    f'{args.timed_profile_delay_slope_ms_per_m_s:.3f}ms per m/s. '
+                    'Whole-profile alignment is unchanged.')
             if args.excite and self.exciter is not None:
                 self.get_logger().info(
                     'Excite stage enabled: closed-loop swing-up to '
@@ -715,6 +729,7 @@ class AdaptivePaperTdfPlayer(Node):
             'nonzero_ic_fitted_omega_rad_s',
             'nonzero_ic_small_angle_omega_rad_s',
             'nonzero_ic_fitted_amplitude_angle_deg',
+            'nonzero_ic_fitted_angle_channel_deg',
             'nonzero_ic_frequency_correction_factor',
             'nonzero_ic_shaper_omega_rad_s',
             'nonzero_ic_shaper_frequency_scale',
@@ -729,6 +744,7 @@ class AdaptivePaperTdfPlayer(Node):
             'nonzero_ic_two_impulse_worst_residual_fraction',
             'nonzero_ic_robust_optimizer_iterations',
             'timed_profile_actuation_lead_ms',
+            'timed_profile_delay_advances_ms',
             'timed_profile_fitted_peak_wall_s',
             'timed_profile_start_wall_s',
             'timed_profile_fitted_peak_payload_time_s',
@@ -1319,6 +1335,8 @@ class AdaptivePaperTdfPlayer(Node):
         )
         self.latest_payload_encoder_sample_age_ms = optional_field(
             'sample_age_ms')
+        payload_angle_deg = optional_field(
+            'pitch_deg' if self.args.axis == 'x' else 'roll_deg')
 
         swing_m = float(msg.data[index])
         cart_sample = self._cart_state_for_wall_time(payload_wall)
@@ -1385,6 +1403,19 @@ class AdaptivePaperTdfPlayer(Node):
                 for sample in self.nonzero_ic_swing_samples
                 if sample[0] >= cutoff_time
             ]
+            # The angle rides in the same message as the displacement it was
+            # derived from, so it shares the repaired sample timestamp exactly.
+            # Fitting it needs no rope length, which is the point.
+            if payload_angle_deg is not None:
+                self.nonzero_ic_angle_samples.append((
+                    self.latest_payload_time,
+                    payload_angle_deg,
+                ))
+                self.nonzero_ic_angle_samples = [
+                    sample
+                    for sample in self.nonzero_ic_angle_samples
+                    if sample[0] >= cutoff_time
+                ]
 
         if self.final_zero_wall is not None:
             residual_t = self.latest_payload_wall - self.final_zero_wall
@@ -2138,6 +2169,40 @@ class AdaptivePaperTdfPlayer(Node):
             cond_b=float('nan'),
         )
 
+    def _fit_nonzero_ic_angle_amplitude_deg(
+        self,
+        window_start_s: float,
+        end_time_s: float,
+    ) -> float | None:
+        """Amplitude of the swing angle over the same window, in degrees.
+
+        The encoder measures angle; the displacement channel is derived from it
+        with the publisher's configured rope length.  Fitting the angle gives
+        ``theta_0`` for the finite-amplitude correction without any rope length
+        entering, so a length that is stale or disagrees between the publisher
+        and this node cannot bias the correction.
+        """
+        window = [
+            sample
+            for sample in self.nonzero_ic_angle_samples
+            if window_start_s <= sample[0] <= end_time_s
+        ]
+        if len(window) < self.args.nonzero_ic_min_fit_samples:
+            return None
+        try:
+            estimate = estimate_free_swing_frequency(
+                window,
+                omega_min_rad_s=self.args.nonzero_ic_omega_min_rad_s,
+                omega_max_rad_s=self.args.nonzero_ic_omega_max_rad_s,
+                grid_count=self.args.nonzero_ic_frequency_grid_count,
+            )
+        except ValueError:
+            return None
+        amplitude_deg = float(estimate.amplitude_mm)
+        if not math.isfinite(amplitude_deg) or amplitude_deg <= 0.0:
+            return None
+        return amplitude_deg
+
     def _update_nonzero_ic_frequency_estimate(
         self,
     ) -> FreeSwingFrequencyEstimate:
@@ -2181,6 +2246,9 @@ class AdaptivePaperTdfPlayer(Node):
                 f'{self.args.nonzero_ic_min_fit_samples} required samples'
             )
             raise NonzeroIcNotReady(self._last_nonzero_ic_fit_error)
+        self.nonzero_ic_fitted_angle_amplitude_deg = (
+            self._fit_nonzero_ic_angle_amplitude_deg(window_start_s, end_time_s)
+        )
         window_duration_s = window[-1][0] - window[0][0]
         minimum_window_s = max(0.5, 0.90 * self.args.tau)
         if window_duration_s < minimum_window_s:
@@ -2408,11 +2476,29 @@ class AdaptivePaperTdfPlayer(Node):
             frequency_estimate is not None
             and self.args.nonzero_ic_finite_amplitude_correction
         ):
+            angle_amplitude_deg = self.nonzero_ic_fitted_angle_amplitude_deg
+            use_angle = (
+                self.args.nonzero_ic_angle_identification
+                and angle_amplitude_deg is not None
+            )
+            if (
+                self.args.nonzero_ic_angle_identification
+                and angle_amplitude_deg is None
+            ):
+                raise NonzeroIcNotReady(
+                    'angle-based identification is enabled but no swing-angle '
+                    'fit is available; check that pose_e_rel publishes '
+                    'pitch_deg/roll_deg labels'
+                )
             try:
                 amplitude_correction = correct_finite_amplitude_frequency(
                     fitted_omega_n,
                     frequency_estimate.amplitude_mm,
                     self.args.robust_rope_length_m,
+                    self.args.nonzero_ic_nonlinearity_gain,
+                    amplitude_angle_rad=(
+                        math.radians(angle_amplitude_deg) if use_angle else None
+                    ),
                 )
             except ValueError as exc:
                 raise NonzeroIcNotReady(
@@ -2933,6 +3019,29 @@ class AdaptivePaperTdfPlayer(Node):
             else:
                 events.append((event_time, velocity))
 
+        delay_advances_ms: tuple[float, ...] | None = None
+        if self.args.timed_profile_delay_compensation:
+            try:
+                compensated, delay_advances_ms = delay_compensated_profile_events(
+                    events,
+                    ActuationDelayModel(
+                        intercept_ms=self.args.timed_profile_delay_intercept_ms,
+                        slope_ms_per_m_s=(
+                            self.args.timed_profile_delay_slope_ms_per_m_s
+                        ),
+                    ),
+                    initial_velocity_mm_s=0.0,
+                )
+            except ValueError as exc:
+                raise NonzeroIcNotReady(
+                    f'actuation delay compensation failed: {exc}'
+                ) from exc
+            events = list(compensated)
+            self.get_logger().info(
+                'Drive-delay compensation advanced knots by '
+                + ', '.join(f'{value:.2f}ms' for value in delay_advances_ms)
+            )
+
         lead_s = start_wall - time.monotonic()
         if lead_s < 0.10:
             raise NonzeroIcNotReady(
@@ -2951,6 +3060,7 @@ class AdaptivePaperTdfPlayer(Node):
             request.vy_mm_s = [float(event[1]) for event in events]
         self.timed_profile_start_wall = start_wall
         self.timed_profile_peak_wall = fitted_peak_wall
+        self.timed_profile_delay_advances_ms = delay_advances_ms
         self.timed_profile_payload_clock_offset_s = self.payload_clock_offset_s
         self.timed_profile_arm_payload_queue_delay_ms = (
             self.latest_payload_queue_delay_ms
@@ -4296,6 +4406,11 @@ class AdaptivePaperTdfPlayer(Node):
             ),
             (
                 ''
+                if self.nonzero_ic_fitted_angle_amplitude_deg is None
+                else self.nonzero_ic_fitted_angle_amplitude_deg
+            ),
+            (
+                ''
                 if self.nonzero_ic_frequency_correction_factor is None
                 else self.nonzero_ic_frequency_correction_factor
             ),
@@ -4351,6 +4466,14 @@ class AdaptivePaperTdfPlayer(Node):
                 ''
                 if self.args.profile != 'nonzero-ic'
                 else self.args.timed_profile_actuation_lead_ms
+            ),
+            (
+                ''
+                if self.timed_profile_delay_advances_ms is None
+                else ';'.join(
+                    f'{value:.12g}'
+                    for value in self.timed_profile_delay_advances_ms
+                )
             ),
             (
                 ''
@@ -4859,6 +4982,69 @@ def parse_args():
             'using the fitted displacement amplitude and '
             '--robust-rope-length-m. The uncorrected fit remains in use for '
             'state and future-peak prediction (default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-nonlinearity-gain',
+        type=float,
+        default=1.0,
+        help=(
+            'Scale the departure of the finite-amplitude correction from '
+            'unity by this factor, so a rig whose payload is not a point mass '
+            'can use its measured softening coefficient c instead of the '
+            'ideal 1/16: gain = c_measured / 0.0625. The 2026-09-04 decay '
+            'sweep (164 windows, 19.8-2.7deg) measured c = 0.0712 +/- 0.0006, '
+            'i.e. gain 1.14, which nulls the residual amplitude slope. '
+            'Requires '
+            '--nonzero-ic-finite-amplitude-correction (default: 1.0, the exact '
+            'simple-pendulum correction).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-angle-identification',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'Take theta_0 for the finite-amplitude correction from a fit of '
+            'the measured swing angle rather than from '
+            'asin(displacement / --robust-rope-length-m). The encoder measures '
+            'angle directly, so this removes the rope length from the '
+            'correction entirely and is immune to a stale or mismatched length '
+            'between the publisher and this node. Requires '
+            '--nonzero-ic-finite-amplitude-correction (default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--timed-profile-delay-compensation',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'Advance each controller-timed staircase knot by the drive delay '
+            'of its own velocity step, relative to the first knot. A large '
+            'velocity step reaches the motor later than a small one, which '
+            'stretches the effective impulse spacing and was previously masked '
+            'by an empirical shaper-frequency scale. Only the differential '
+            'delay is removed; whole-profile alignment stays with '
+            '--timed-profile-actuation-lead-ms (default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--timed-profile-delay-intercept-ms',
+        type=float,
+        default=8.73,
+        help=(
+            'Zero-step intercept of the affine drive-delay model used by '
+            '--timed-profile-delay-compensation (default: 8.73ms, regressed '
+            'from 100 switch events over 25 runs).'
+        ),
+    )
+    parser.add_argument(
+        '--timed-profile-delay-slope-ms-per-m-s',
+        type=float,
+        default=8.725,
+        help=(
+            'Velocity-step sensitivity of the affine drive-delay model, in ms '
+            'per m/s of commanded step (default: 8.725).'
         ),
     )
     parser.add_argument(
@@ -5493,6 +5679,72 @@ def check_args(args) -> bool:
     ):
         print(
             'Refusing: --timed-profile-actuation-lead-ms requires '
+            '--profile nonzero-ic with --controller-timed-profile',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        not math.isfinite(args.nonzero_ic_nonlinearity_gain)
+        or args.nonzero_ic_nonlinearity_gain < 0.0
+        or args.nonzero_ic_nonlinearity_gain > 5.0
+    ):
+        print(
+            'Refusing: --nonzero-ic-nonlinearity-gain must be finite and '
+            'in [0, 5]',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.nonzero_ic_nonlinearity_gain != 1.0
+        and not args.nonzero_ic_finite_amplitude_correction
+    ):
+        print(
+            'Refusing: --nonzero-ic-nonlinearity-gain requires '
+            '--nonzero-ic-finite-amplitude-correction',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.nonzero_ic_angle_identification
+        and not args.nonzero_ic_finite_amplitude_correction
+    ):
+        print(
+            'Refusing: --nonzero-ic-angle-identification requires '
+            '--nonzero-ic-finite-amplitude-correction',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        not math.isfinite(args.timed_profile_delay_intercept_ms)
+        or args.timed_profile_delay_intercept_ms < 0.0
+        or args.timed_profile_delay_intercept_ms > 100.0
+    ):
+        print(
+            'Refusing: --timed-profile-delay-intercept-ms must be finite and '
+            'in [0, 100]ms',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        not math.isfinite(args.timed_profile_delay_slope_ms_per_m_s)
+        or args.timed_profile_delay_slope_ms_per_m_s < 0.0
+        or args.timed_profile_delay_slope_ms_per_m_s > 100.0
+    ):
+        print(
+            'Refusing: --timed-profile-delay-slope-ms-per-m-s must be finite '
+            'and in [0, 100]ms per m/s',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.timed_profile_delay_compensation
+        and (
+            args.profile != 'nonzero-ic'
+            or not args.controller_timed_profile
+        )
+    ):
+        print(
+            'Refusing: --timed-profile-delay-compensation requires '
             '--profile nonzero-ic with --controller-timed-profile',
             file=sys.stderr,
         )

@@ -170,6 +170,98 @@ class FreeSwingFrequencyEstimate:
 
 
 @dataclass(frozen=True)
+class ActuationDelayModel:
+    """Affine model of the drive's area-equivalent velocity-step delay.
+
+    A commanded velocity step does not appear at the motor instantaneously.
+    The *area-equivalent* delay is the centroid of the realised step, i.e. the
+    ``tau`` for which the lost travel equals ``delta_v * tau``; it is the
+    quantity the timing audit reports as ``motor_area_equivalent_delay_ms``.
+
+    Regressing 100 switch events from 25 controller-timed runs
+    (2026-09-01..02) gave
+
+        tau = 8.73 ms + 8.725 ms per (m/s) of |delta v|,   p = 0.004
+
+    with median 9.4 ms below 100 mm/s and 17.1 ms in the 600-800 mm/s bin.
+    Because a nonzero-IC staircase opens with a small step and follows it with
+    a large one, the large impulse lands roughly 7 ms later than the small one
+    and the *effective* impulse spacing is stretched by that difference.
+    """
+
+    intercept_ms: float = 8.73
+    slope_ms_per_m_s: float = 8.725
+
+    def __post_init__(self) -> None:
+        for name in ('intercept_ms', 'slope_ms_per_m_s'):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    f'actuation delay {name} must be finite and nonnegative')
+
+    def delay_ms(self, delta_velocity_mm_s: float) -> float:
+        """Area-equivalent delay of a step of ``delta_velocity_mm_s``."""
+        delta = float(delta_velocity_mm_s)
+        if not math.isfinite(delta):
+            raise ValueError('velocity step must be finite')
+        return (
+            float(self.intercept_ms)
+            + float(self.slope_ms_per_m_s) * abs(delta) * 1.0e-3
+        )
+
+
+def delay_compensated_profile_events(
+    events: Iterable[tuple[float, float]],
+    model: ActuationDelayModel,
+    initial_velocity_mm_s: float = 0.0,
+) -> tuple[tuple[tuple[float, float], ...], tuple[float, ...]]:
+    """Advance each staircase knot by its step's delay, relative to the first.
+
+    Only the *differential* delay is removed.  A delay common to every switch
+    merely translates the whole profile in time: it changes neither the travel
+    integral nor the modal cancellation, and the epoch alignment against the
+    fitted payload peak is already owned by ``--timed-profile-actuation-lead-ms``.
+    The differential part is what stretches the impulse spacing, and stretched
+    spacing is exactly what an empirical shaper-frequency scale was hiding.
+
+    Returns the compensated ``(time_s, velocity_mm_s)`` knots -- whose first
+    time is still ``0`` as the service contract requires -- together with the
+    per-knot advance in milliseconds, positive meaning the knot is commanded
+    that much earlier than nominal.  Raises ``ValueError`` if compensation
+    would reorder knots.
+    """
+    raw = tuple((float(t), float(v)) for t, v in events)
+    if not raw:
+        raise ValueError('profile must contain at least one knot')
+    if any(not math.isfinite(t) or not math.isfinite(v) for t, v in raw):
+        raise ValueError('profile knots must be finite')
+
+    previous_velocity = float(initial_velocity_mm_s)
+    if not math.isfinite(previous_velocity):
+        raise ValueError('initial velocity must be finite')
+
+    delays_ms: list[float] = []
+    for _, velocity in raw:
+        delays_ms.append(model.delay_ms(velocity - previous_velocity))
+        previous_velocity = velocity
+
+    reference_ms = delays_ms[0]
+    shifts_ms = tuple(reference_ms - delay for delay in delays_ms)
+    compensated = tuple(
+        (time_s + 1.0e-3 * shift_ms, velocity)
+        for (time_s, velocity), shift_ms in zip(raw, shifts_ms)
+    )
+    for earlier, later in zip(compensated, compensated[1:]):
+        if later[0] <= earlier[0]:
+            raise ValueError(
+                'actuation delay compensation reordered the profile knots; '
+                'the staircase has switches closer together than their '
+                'differential drive delay'
+            )
+    return compensated, tuple(-shift for shift in shifts_ms)
+
+
+@dataclass(frozen=True)
 class FiniteAmplitudeFrequencyCorrection:
     """Map a measured finite-amplitude period to the pendulum's linear pole."""
 
@@ -177,40 +269,83 @@ class FiniteAmplitudeFrequencyCorrection:
     small_angle_omega_rad_s: float
     amplitude_angle_rad: float
     correction_factor: float
+    simple_pendulum_correction_factor: float = 1.0
+    nonlinearity_gain: float = 1.0
 
 
 def correct_finite_amplitude_frequency(
     finite_amplitude_omega_rad_s: float,
-    amplitude_mm: float,
-    rope_length_m: float,
+    amplitude_mm: float | None = None,
+    rope_length_m: float | None = None,
+    nonlinearity_gain: float = 1.0,
+    *,
+    amplitude_angle_rad: float | None = None,
 ) -> FiniteAmplitudeFrequencyCorrection:
-    """Return the exact undamped simple-pendulum small-angle frequency.
+    """Return the undamped small-angle frequency of the observed pendulum.
 
     The free-swing fit observes the finite-amplitude angular frequency
 
         omega_f = pi * omega_0 / (2*K(sin(theta_0/2)^2)),
 
-    while the linear nonzero-IC model requires ``omega_0``.  ``amplitude_mm``
-    is the fitted horizontal payload displacement amplitude, so
-    ``theta_0 = asin(amplitude / rope_length)``.  The complete elliptic
-    integral is evaluated through its arithmetic-geometric-mean identity,
-    keeping this realtime helper independent of an iterative ODE fit.
+    while the linear nonzero-IC model requires ``omega_0``.  The complete
+    elliptic integral is evaluated through its arithmetic-geometric-mean
+    identity, keeping this realtime helper independent of an iterative ODE fit.
+
+    ``theta_0`` may be supplied two ways.  Pass ``amplitude_angle_rad`` when the
+    swing angle has been fitted directly -- the encoder measures angle, so this
+    needs no rope length at all and is the preferred path.  Otherwise
+    ``amplitude_mm`` is the fitted horizontal displacement amplitude and
+    ``theta_0 = asin(amplitude / rope_length)``; that inverts the same length
+    the publisher used to form the displacement, so the two cancel *provided
+    both are configured identically*.  Relying on that coupling is the reason
+    the angle path exists.
+
+    That closed form assumes an ideal *simple* pendulum, whose leading-order
+    softening is ``omega(theta_0)/omega_0 = 1 - theta_0^2/16``.  The rig's
+    payload is not a point mass, and the 2026-09-04 single-decay sweep (164
+    sliding-window fits spanning 19.8-2.7 deg in one release) measured
+
+        omega(theta_0) = omega_0 * (1 - c*theta_0^2),  c = 0.0712 +/- 0.0006
+
+    against the ideal ``1/16 = 0.0625`` -- 14 sigma away, so the departure is
+    real.  The corresponding gain 1.14 nulls the residual amplitude slope.  ``nonlinearity_gain`` scales the
+    departure of the correction from unity by ``c_measured / c_ideal`` so a
+    calibrated rig can use its own softening coefficient:
+
+        applied = 1 + gain * (simple_pendulum_factor - 1).
+
+    The default of 1.0 reproduces the exact simple-pendulum correction, so
+    behaviour is unchanged unless a gain is configured.
     """
     omega_f = float(finite_amplitude_omega_rad_s)
-    amplitude_m = abs(float(amplitude_mm)) * 1.0e-3
-    length_m = float(rope_length_m)
+    gain = float(nonlinearity_gain)
     if not math.isfinite(omega_f) or omega_f <= 0.0:
         raise ValueError('finite-amplitude frequency must be positive and finite')
-    if not math.isfinite(amplitude_m):
-        raise ValueError('finite-amplitude displacement must be finite')
-    if not math.isfinite(length_m) or length_m <= 0.0:
-        raise ValueError('rope length must be positive and finite')
-    amplitude_ratio = amplitude_m / length_m
-    if amplitude_ratio >= 1.0:
-        raise ValueError(
-            'fitted swing amplitude must be smaller than the rope length')
+    if not math.isfinite(gain) or gain < 0.0:
+        raise ValueError('nonlinearity gain must be finite and nonnegative')
 
-    theta_0 = math.asin(amplitude_ratio)
+    if amplitude_angle_rad is not None:
+        theta_0 = abs(float(amplitude_angle_rad))
+        if not math.isfinite(theta_0):
+            raise ValueError('fitted swing angle must be finite')
+        if theta_0 >= 0.5 * math.pi:
+            raise ValueError('fitted swing angle must be below 90 degrees')
+    else:
+        if amplitude_mm is None or rope_length_m is None:
+            raise ValueError(
+                'supply amplitude_angle_rad, or both amplitude_mm and '
+                'rope_length_m')
+        amplitude_m = abs(float(amplitude_mm)) * 1.0e-3
+        length_m = float(rope_length_m)
+        if not math.isfinite(amplitude_m):
+            raise ValueError('finite-amplitude displacement must be finite')
+        if not math.isfinite(length_m) or length_m <= 0.0:
+            raise ValueError('rope length must be positive and finite')
+        amplitude_ratio = amplitude_m / length_m
+        if amplitude_ratio >= 1.0:
+            raise ValueError(
+                'fitted swing amplitude must be smaller than the rope length')
+        theta_0 = math.asin(amplitude_ratio)
     elliptic_parameter = math.sin(0.5 * theta_0) ** 2
     arithmetic = 1.0
     geometric = math.sqrt(1.0 - elliptic_parameter)
@@ -220,12 +355,18 @@ def correct_finite_amplitude_frequency(
         arithmetic, geometric = next_arithmetic, next_geometric
         if abs(arithmetic - geometric) <= 1.0e-15 * arithmetic:
             break
-    correction_factor = 1.0 / arithmetic
+    simple_pendulum_factor = 1.0 / arithmetic
+    correction_factor = 1.0 + gain * (simple_pendulum_factor - 1.0)
+    if not math.isfinite(correction_factor) or correction_factor <= 0.0:
+        raise ValueError(
+            'nonlinearity gain produced a nonpositive frequency correction')
     return FiniteAmplitudeFrequencyCorrection(
         finite_amplitude_omega_rad_s=omega_f,
         small_angle_omega_rad_s=omega_f * correction_factor,
         amplitude_angle_rad=theta_0,
         correction_factor=correction_factor,
+        simple_pendulum_correction_factor=simple_pendulum_factor,
+        nonlinearity_gain=gain,
     )
 
 
