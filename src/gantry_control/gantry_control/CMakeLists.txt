@@ -96,6 +96,7 @@ install(PROGRAMS
   scripts/paper_single_test.py
   scripts/plot_residual_energy.py
   scripts/analyze_traj_latency.py
+  scripts/analyze_nzic_motor_response.py
   scripts/plot_adaptive_paper_run.py
   scripts/jog_position_verify.py
   scripts/crane_dashboard_server.py
@@ -139,6 +140,11 @@ if(BUILD_TESTING)
   )
   ament_add_pytest_test(plot_adaptive_paper_run_test
     test/test_plot_adaptive_paper_run.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts
+    TIMEOUT 30
+  )
+  ament_add_pytest_test(analyze_nzic_motor_response_test
+    test/test_analyze_nzic_motor_response.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts
     TIMEOUT 30
   )

@@ -3,16 +3,23 @@ import sys
 import time
 from types import MethodType, SimpleNamespace
 
+import numpy as np
 import pytest
 from std_msgs.msg import Float64MultiArray, MultiArrayDimension
 
 from adaptive_paper_tdf_player import (
     AdaptivePaperTdfPlayer,
+    NonzeroIcNotReady,
+    PositionPeakSample,
+    confirmed_positive_position_peak,
     GantryStateSample,
     TimedPayloadObservation,
     actuator_compensated_profile_start,
     check_args,
     closer_timed_payload_observation,
+    coupling_id_doublet_events,
+    effective_payload_sample_age_ms,
+    fixed_model_delay_s,
     payload_time_at_wall,
     payload_wall_at_time,
     parse_args,
@@ -27,7 +34,10 @@ from nonzero_ic_shaper import (
     correct_finite_amplitude_frequency,
     delay_compensated_profile_events,
     estimate_free_swing_frequency,
+    fit_free_swing_at_fixed_frequency,
     solve_nonzero_ic_shaper,
+    solve_nonzero_ic_five_switch,
+    solve_nonzero_ic_three_segment_reversal,
     solve_robust_nonzero_ic_shaper,
 )
 
@@ -44,6 +54,41 @@ class _RecordingLogger:
 
     def error(self, message):
         self.messages.append(message)
+
+
+def test_coupling_id_doublet_events_return_to_the_anchor():
+    events = coupling_id_doublet_events(1.0, 150.0, 0.65)
+
+    assert [event[0] for event in events] == pytest.approx([0.0, 0.65, 1.30])
+    assert [event[1] for event in events] == pytest.approx([150.0, -150.0, 0.0])
+    net_travel_mm = sum(
+        events[index][1] * (events[index + 1][0] - events[index][0])
+        for index in range(len(events) - 1)
+    )
+    assert net_travel_mm == pytest.approx(0.0)
+
+
+def test_coupling_id_doublet_events_reverse_the_whole_profile():
+    events = coupling_id_doublet_events(-1.0, 150.0, 0.65)
+    assert [event[0] for event in events] == pytest.approx([0.0, 0.65, 1.30])
+    assert [event[1] for event in events] == pytest.approx([-150.0, 150.0, 0.0])
+
+
+def test_coupling_id_velocity_and_end_time_are_zero_net_travel():
+    player = SimpleNamespace(
+        args=SimpleNamespace(profile='coupling-id'),
+        direction=1.0,
+        vmax_abs_mm_s=150.0,
+        tf=0.65,
+    )
+
+    assert AdaptivePaperTdfPlayer._axis_velocity_for_time(player, -0.01) == 0.0
+    assert AdaptivePaperTdfPlayer._axis_velocity_for_time(player, 0.0) == 150.0
+    assert AdaptivePaperTdfPlayer._axis_velocity_for_time(player, 0.649) == 150.0
+    assert AdaptivePaperTdfPlayer._axis_velocity_for_time(player, 0.65) == -150.0
+    assert AdaptivePaperTdfPlayer._axis_velocity_for_time(player, 1.299) == -150.0
+    assert AdaptivePaperTdfPlayer._axis_velocity_for_time(player, 1.30) == 0.0
+    assert AdaptivePaperTdfPlayer._end_time(player) == pytest.approx(1.30)
 
 
 def test_frequency_scale_does_not_modify_the_fitted_frequency_value():
@@ -434,6 +479,72 @@ def test_arming_without_compensation_sends_the_nominal_profile():
     assert player.timed_profile_delay_advances_ms is None
 
 
+def test_coupling_id_arming_sends_an_atomic_return_to_anchor_profile():
+    sent = {}
+
+    class Client:
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            sent['request'] = request
+            return object()
+
+    class Clock:
+        def now(self):
+            return SimpleNamespace(nanoseconds=1_000_000_000)
+
+    player = SimpleNamespace(
+        timed_profile_cli=Client(),
+        latest_cart_q_mm=200.0,
+        direction=1.0,
+        vmax_abs_mm_s=150.0,
+        tf=0.65,
+        payload_clock_offset_s=0.0,
+        latest_payload_queue_delay_ms=2.0,
+        args=SimpleNamespace(
+            axis='x',
+            target_distance_mm=97.5,
+            workspace_min_mm=0.0,
+            workspace_max_mm=1150.0,
+            workspace_margin_mm=5.0,
+            timed_profile_lead_s=1.0,
+        ),
+        get_logger=lambda: _RecordingLogger(),
+        get_clock=lambda: Clock(),
+    )
+
+    now = time.monotonic()
+    AdaptivePaperTdfPlayer._arm_coupling_id_profile(player, now)
+
+    request = sent['request']
+    assert request.time_s == pytest.approx([0.0, 0.65, 1.30])
+    assert request.vx_mm_s == pytest.approx([150.0, -150.0, 0.0])
+    assert request.vy_mm_s == pytest.approx([0.0, 0.0, 0.0])
+    assert player.timed_profile_start_wall == pytest.approx(now + 1.0)
+    assert player.phase == 'arm_profile'
+
+
+def test_coupling_id_arming_rejects_a_workspace_excursion():
+    player = SimpleNamespace(
+        timed_profile_cli=SimpleNamespace(service_is_ready=lambda: True),
+        latest_cart_q_mm=1100.0,
+        direction=1.0,
+        vmax_abs_mm_s=150.0,
+        tf=0.65,
+        args=SimpleNamespace(
+            target_distance_mm=97.5,
+            workspace_min_mm=0.0,
+            workspace_max_mm=1150.0,
+            workspace_margin_mm=5.0,
+        ),
+    )
+
+    with pytest.raises(ValueError, match='leaves the configured workspace'):
+        AdaptivePaperTdfPlayer._arm_coupling_id_profile(
+            player, time.monotonic())
+
+
 @pytest.mark.parametrize(
     ('extra_argv', 'accepted'),
     [
@@ -541,6 +652,17 @@ def test_payload_clock_calibration_restarts_after_source_clock_reset():
 def test_payload_clock_mapping_is_invertible():
     assert payload_time_at_wall(100.25, 80.0) == pytest.approx(20.25)
     assert payload_wall_at_time(20.25, 80.0) == pytest.approx(100.25)
+
+
+def test_effective_payload_sample_age_does_not_double_count_transport_age():
+    assert effective_payload_sample_age_ms(6.4, 5.4) == pytest.approx(6.4)
+    assert effective_payload_sample_age_ms(3.1, 5.5) == pytest.approx(5.5)
+
+
+def test_effective_payload_sample_age_requires_clock_calibrated_delay():
+    assert effective_payload_sample_age_ms(None, 5.0) is None
+    assert effective_payload_sample_age_ms(float('nan'), 5.0) is None
+    assert effective_payload_sample_age_ms(4.0, None) == pytest.approx(4.0)
 
 
 def test_nearest_measured_peak_observation_is_kept_separate_from_prediction():
@@ -679,6 +801,34 @@ def test_free_swing_fit_rejects_an_insufficient_window():
         )
 
 
+def test_fixed_frequency_position_fit_recovers_state_without_derivative():
+    omega = 3.2955
+    amplitude_mm = 105.0
+    phase_rad = -0.41
+    offset_mm = 2.75
+    samples = []
+    for index in range(151):
+        time_s = index * 0.01
+        position_mm = (
+            offset_mm
+            + amplitude_mm * math.cos(omega * time_s + phase_rad)
+            + 0.2 * math.sin(19.0 * time_s)
+        )
+        samples.append((time_s, position_mm))
+
+    estimate = fit_free_swing_at_fixed_frequency(samples, omega)
+    position_mm, velocity_mm_s = estimate.oscillation_state_at(1.5)
+
+    assert estimate.omega_n_rad_s == pytest.approx(omega)
+    assert estimate.amplitude_mm == pytest.approx(amplitude_mm, abs=0.1)
+    assert position_mm == pytest.approx(
+        amplitude_mm * math.cos(omega * 1.5 + phase_rad), abs=0.1)
+    assert velocity_mm_s == pytest.approx(
+        -amplitude_mm * omega * math.sin(omega * 1.5 + phase_rad),
+        abs=0.5,
+    )
+
+
 def test_matches_supplied_matlab_example():
     shaper = solve_nonzero_ic_shaper(
         initial_swing_mm=100.0,
@@ -724,6 +874,115 @@ def test_command_has_expected_four_intervals_and_exact_displacement():
     )
     assert displacement_mm == pytest.approx(600.0, abs=1.0e-10)
 
+
+def test_nonzero_ic_five_switch_matches_supplied_closed_form_and_matrix():
+    shaper = solve_nonzero_ic_five_switch(
+        initial_swing_mm=50.0,
+        initial_payload_velocity_mm_s=100.0,
+        maximum_speed_mm_s=500.0,
+        omega_n_rad_s=2.0 * math.pi,
+        move_duration_s=0.75,
+    )
+
+    theta = np.arange(5, dtype=float) * math.pi / 2.0
+    theta_p = 2.0 * math.pi * 0.75
+    pulse_phasor = 1.0 - np.exp(-1j * theta_p)
+    alpha = 2.0 * math.pi * 50.0 / 500.0
+    beta = 100.0 / 500.0
+    gamma = (beta + 1j * alpha) / pulse_phasor
+    delta = (
+        theta_p * np.exp(-1j * theta_p) * gamma - alpha
+    ) / pulse_phasor
+    matrix = np.vstack((
+        np.ones(5),
+        np.cos(theta),
+        -np.sin(theta),
+        theta * np.cos(theta),
+        -theta * np.sin(theta),
+    ))
+    numerical = np.linalg.solve(matrix, np.asarray((
+        1.0, gamma.real, gamma.imag, delta.real, delta.imag)))
+
+    assert shaper.impulse_times_s == pytest.approx(
+        tuple(theta / (2.0 * math.pi)), abs=1e-12)
+    assert shaper.amplitudes == pytest.approx(tuple(numerical), abs=1e-12)
+    assert sum(shaper.amplitudes) == pytest.approx(1.0, abs=1e-12)
+    assert shaper.terminal_position_residual_mm == pytest.approx(0.0, abs=1e-9)
+    assert shaper.terminal_velocity_residual_mm_s == pytest.approx(0.0, abs=1e-9)
+    assert shaper.derivative_condition_error == pytest.approx(0.0, abs=1e-12)
+    assert not shaper.is_forward_only
+
+
+def test_nonzero_ic_five_switch_propagates_id_start_state_through_delay():
+    omega = 3.2
+    delay = 0.8
+    x0 = 120.0
+    v0 = -40.0
+    cosine = math.cos(omega * delay)
+    sine = math.sin(omega * delay)
+    x_at_command = x0 * cosine + v0 * sine / omega
+    v_at_command = -omega * x0 * sine + v0 * cosine
+    delayed = solve_nonzero_ic_five_switch(
+        initial_swing_mm=x0,
+        initial_payload_velocity_mm_s=v0,
+        maximum_speed_mm_s=700.0,
+        omega_n_rad_s=omega,
+        move_duration_s=1.1,
+        initial_delay_s=delay,
+    )
+    direct = solve_nonzero_ic_five_switch(
+        initial_swing_mm=x_at_command,
+        initial_payload_velocity_mm_s=v_at_command,
+        maximum_speed_mm_s=700.0,
+        omega_n_rad_s=omega,
+        move_duration_s=1.1,
+    )
+    assert delayed.amplitudes == pytest.approx(direct.amplitudes, abs=1e-12)
+
+
+def test_nonzero_ic_five_switch_keeps_exact_formula_and_reports_speed_violation():
+    with pytest.raises(ValueError, match='exceeds the speed bound'):
+        solve_nonzero_ic_five_switch(
+            initial_swing_mm=50.0,
+            initial_payload_velocity_mm_s=100.0,
+            maximum_speed_mm_s=500.0,
+            omega_n_rad_s=2.0 * math.pi,
+            move_duration_s=0.75,
+            maximum_absolute_gain=1.0,
+        )
+
+
+@pytest.mark.parametrize('initial_swing_mm', [80.0, 100.0, 120.0, 140.0])
+def test_three_segment_reversal_is_exact_and_speed_bounded(initial_swing_mm):
+    result = solve_nonzero_ic_three_segment_reversal(
+        initial_swing_mm=initial_swing_mm,
+        initial_payload_velocity_mm_s=0.0,
+        target_distance_mm=375.0,
+        maximum_speed_mm_s=500.0,
+        omega_n_rad_s=3.678,
+        initial_delay_s=2.0 * math.pi / 3.678,
+    )
+
+    assert result.event_positions_mm[0] == pytest.approx(0.0)
+    assert result.event_positions_mm[-1] == pytest.approx(375.0, abs=1.0e-8)
+    assert max(abs(value) for value in result.velocities_mm_s) <= 500.0
+    assert result.velocities_mm_s[0] > 0.0
+    assert result.velocities_mm_s[1] < 0.0
+    assert result.velocities_mm_s[2] > 0.0
+    assert result.terminal_position_residual_mm == pytest.approx(0.0, abs=1.0e-8)
+    assert result.terminal_velocity_residual_mm_s == pytest.approx(0.0, abs=1.0e-8)
+
+
+def test_three_segment_reversal_rejects_unreachable_speed_bound():
+    with pytest.raises(ValueError, match='speed bound'):
+        solve_nonzero_ic_three_segment_reversal(
+            initial_swing_mm=120.0,
+            initial_payload_velocity_mm_s=0.0,
+            target_distance_mm=375.0,
+            maximum_speed_mm_s=20.0,
+            omega_n_rad_s=3.678,
+            maximum_segment_duration_s=2.0,
+        )
 
 def test_robust_nonzero_ic_schedule_is_forward_only_exact_and_improves_band():
     vmax = 750.0
@@ -827,6 +1086,61 @@ def test_piecewise_crane_dynamics_finish_at_rest_over_the_trolley():
     assert payload_velocity == pytest.approx(0.0, abs=1.0e-10)
 
 
+def test_prescribed_delay_uses_id_start_state_and_finishes_at_rest():
+    omega = math.pi
+    vmax = 240.0
+    delay = 5.25
+    shaper = solve_nonzero_ic_shaper(
+        initial_swing_mm=100.0,
+        initial_payload_velocity_mm_s=20.0,
+        maximum_speed_mm_s=vmax,
+        omega_n_rad_s=omega,
+        move_duration_s=2.5,
+        initial_delay_s=delay,
+    )
+
+    # Propagate freely from t0 through tau, then apply the returned local
+    # staircase. This independently checks the paper's IC-at-ID-start rule.
+    relative_position = 100.0
+    relative_velocity = 20.0
+    phase = omega * delay
+    relative_position, relative_velocity = (
+        relative_position * math.cos(phase)
+        + relative_velocity * math.sin(phase) / omega,
+        -omega * relative_position * math.sin(phase)
+        + relative_velocity * math.cos(phase),
+    )
+    trolley_position = 0.0
+    payload_position = relative_position
+    payload_velocity = relative_velocity
+    segments = (
+        (shaper.switch_time_s, shaper.A0 * vmax),
+        (shaper.move_duration_s - shaper.switch_time_s, vmax),
+        (shaper.switch_time_s, shaper.A1 * vmax),
+    )
+    for duration, trolley_velocity in segments:
+        relative_position = payload_position - trolley_position
+        relative_velocity = payload_velocity - trolley_velocity
+        phase = omega * duration
+        next_relative_position = (
+            relative_position * math.cos(phase)
+            + relative_velocity * math.sin(phase) / omega
+        )
+        next_relative_velocity = (
+            -omega * relative_position * math.sin(phase)
+            + relative_velocity * math.cos(phase)
+        )
+        trolley_position += trolley_velocity * duration
+        payload_position = trolley_position + next_relative_position
+        payload_velocity = trolley_velocity + next_relative_velocity
+
+    assert trolley_position == pytest.approx(600.0, abs=1.0e-10)
+    assert payload_position == pytest.approx(trolley_position, abs=1.0e-10)
+    assert payload_velocity == pytest.approx(0.0, abs=1.0e-10)
+    assert shaper.terminal_position_residual_mm == pytest.approx(0.0, abs=1.0e-10)
+    assert shaper.terminal_velocity_residual_mm_s == pytest.approx(0.0, abs=1.0e-10)
+
+
 def test_zero_initial_state_reduces_to_standard_zv():
     shaper = solve_nonzero_ic_shaper(
         initial_swing_mm=0.0,
@@ -902,6 +1216,32 @@ def test_rejects_a_switch_after_the_unshaped_move():
         )
 
 
+def test_professor_two_switch_allows_separated_rectangular_pulses():
+    solution = solve_nonzero_ic_shaper(
+        initial_swing_mm=20.0,
+        initial_payload_velocity_mm_s=350.0,
+        maximum_speed_mm_s=500.0,
+        omega_n_rad_s=3.29867226,
+        move_duration_s=0.75,
+        maximum_absolute_gain=1.0,
+        allow_separated_pulses=True,
+    )
+
+    assert (solution.A0, solution.A1) == pytest.approx(
+        (0.68399214, 0.31600786), abs=1.0e-8)
+    assert solution.switch_time_s == pytest.approx(0.89896254, abs=1.0e-8)
+    assert np.asarray(solution.gain_events()) == pytest.approx(np.asarray((
+        (0.0, 0.68399214),
+        (0.75, 0.0),
+        (0.89896254, 0.31600786),
+        (1.64896254, 0.0),
+    )), abs=1.0e-8)
+    assert solution.terminal_position_residual_mm == pytest.approx(
+        0.0, abs=1.0e-9)
+    assert solution.terminal_velocity_residual_mm_s == pytest.approx(
+        0.0, abs=1.0e-9)
+
+
 @pytest.mark.parametrize(
     'override',
     [
@@ -921,6 +1261,492 @@ def test_rejects_invalid_inputs(override):
     arguments.update(override)
     with pytest.raises(ValueError):
         solve_nonzero_ic_shaper(**arguments)
+
+
+def _position_peak_samples(direction=1.0):
+    values = [
+        (-0.09, -20.0), (-0.08, -10.0), (-0.07, 0.0),
+        (-0.06, 30.0), (-0.05, 80.0), (-0.04, 130.0),
+        (-0.03, 170.0), (-0.02, 180.0),
+        (-0.01, 181.5), (0.00, 181.5), (0.01, 181.5),
+        (0.02, 180.9), (0.03, 180.3), (0.04, 179.5),
+    ]
+    return [
+        PositionPeakSample(
+            time_s=5.0 + dt,
+            swing_mm=direction * swing,
+            angle_deg=direction * swing / 10.0,
+            cart_velocity_mm_s=0.0,
+        )
+        for dt, swing in values
+    ]
+
+
+@pytest.mark.parametrize('direction', [1.0, -1.0])
+def test_position_peak_detector_backdates_quantized_plateau(direction):
+    samples = _position_peak_samples(direction)
+    assert confirmed_positive_position_peak(samples[:-3], direction, 10.0) is None
+    peak = confirmed_positive_position_peak(samples, direction, 10.0)
+
+    assert peak is not None
+    assert peak.time_s == pytest.approx(5.0)
+    assert peak.swing_mm == pytest.approx(direction * 181.5)
+    assert peak.cart_velocity_mm_s == pytest.approx(0.0)
+
+
+def test_position_peak_detector_requires_negative_to_positive_lobe():
+    samples = _position_peak_samples()[3:]
+    assert confirmed_positive_position_peak(samples, 1.0, 10.0) is None
+
+
+def test_id_start_capture_uses_position_peak_and_preserves_backdated_samples():
+    samples = _position_peak_samples()
+    player = SimpleNamespace(
+        latest_payload_wall=10.04,
+        latest_payload_time=5.04,
+        payload_clock_offset_s=5.0,
+        direction=1.0,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            nonzero_ic_start_at_peak=True,
+            nonzero_ic_min_fit_amplitude_mm=10.0,
+            tau=4.0,
+        ),
+        nonzero_ic_pre_id_peak_samples=samples.copy(),
+        nonzero_ic_swing_samples=[(4.0, 10.0)],
+        nonzero_ic_angle_samples=[(4.0, 1.0)],
+        get_logger=lambda: _RecordingLogger(),
+    )
+    player._latch_nonzero_ic_id_start = MethodType(
+        AdaptivePaperTdfPlayer._latch_nonzero_ic_id_start, player)
+    player._current_nonzero_ic_world_state = lambda: pytest.fail(
+        'filtered velocity must not define t0')
+
+    captured = AdaptivePaperTdfPlayer._maybe_capture_nonzero_ic_id_start(
+        player, now=10.04)
+
+    assert captured is True
+    assert player.phase == 'id_hold'
+    assert player.nonzero_ic_id_start_payload_time == pytest.approx(5.0)
+    assert player.nonzero_ic_id_start_wall == pytest.approx(10.0)
+    assert player.nonzero_ic_id_start_measured_swing_mm == pytest.approx(181.5)
+    assert player.nonzero_ic_id_start_measured_payload_velocity_mm_s == 0.0
+    assert player.nonzero_ic_id_start_peak_confirmation_delay_ms == pytest.approx(40.0)
+    assert player.nonzero_ic_swing_samples[0] == pytest.approx((5.0, 181.5))
+    assert len(player.nonzero_ic_swing_samples) == 5
+    assert player.nonzero_ic_angle_samples[0][0] == pytest.approx(5.0)
+
+
+def test_fixed_model_five_switch_peak_capture_skips_identification():
+    logger = _RecordingLogger()
+    player = SimpleNamespace(
+        latest_payload_wall=10.04,
+        payload_clock_offset_s=5.0,
+        nonzero_ic_pre_id_peak_samples=[],
+        nonzero_ic_swing_samples=[],
+        nonzero_ic_angle_samples=[],
+        args=SimpleNamespace(
+            tau=4.0,
+            nonzero_ic_five_switch=True,
+            nonzero_ic_adaptive_frequency=False,
+            nonzero_ic_omega_rad_s=3.3,
+            nonzero_ic_five_switch_delay_s=5.292467389,
+        ),
+        get_logger=lambda: logger,
+    )
+
+    AdaptivePaperTdfPlayer._latch_nonzero_ic_id_start(
+        player,
+        now=10.04,
+        sample_time_s=5.0,
+        world_swing_mm=107.93,
+        world_velocity_mm_s=0.0,
+        angle_deg=6.78,
+        pre_id_samples=[],
+        source='position peak',
+    )
+
+    assert player.phase == 'wait_peak'
+    assert player.id_hold_start_wall == pytest.approx(10.0)
+    assert 'no system identification' in logger.messages[-1]
+
+
+def test_fixed_model_five_switch_uses_prescribed_activation_delay():
+    calls = {}
+    player = SimpleNamespace(
+        latest_payload_wall=104.0,
+        latest_payload_queue_delay_ms=20.0,
+        latest_payload_encoder_sample_age_ms=2.0,
+        nonzero_ic_id_start_wall=100.0,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            excite=True,
+            controller_timed_profile=True,
+            timed_profile_actuation_lead_ms=0.0,
+            nonzero_ic_max_payload_queue_delay_ms=5.0,
+            nonzero_ic_adaptive_frequency=False,
+            nonzero_ic_robust=False,
+            nonzero_ic_five_switch=True,
+            nonzero_ic_five_switch_delay_s=5.292467389,
+        ),
+        phase='wait_peak',
+        get_logger=lambda: _RecordingLogger(),
+    )
+    player._configure_nonzero_ic_schedule = (
+        lambda state_capture_wall_override: calls.update(
+            activation=state_capture_wall_override))
+    player._arm_controller_timed_profile = (
+        lambda start_wall, reference_wall: calls.update(
+            start=start_wall, reference=reference_wall))
+
+    started = AdaptivePaperTdfPlayer._maybe_begin_nonzero_ic_profile(
+        player, now=104.0)
+
+    assert started is False
+    assert calls['activation'] == pytest.approx(105.292467389)
+    assert calls['start'] == pytest.approx(105.292467389)
+    assert calls['reference'] == pytest.approx(105.292467389)
+
+
+def test_direct_state_hybrid_arms_atomic_profile_after_short_lead():
+    calls = {}
+    player = SimpleNamespace(
+        latest_payload_wall=104.0,
+        latest_payload_queue_delay_ms=2.0,
+        latest_payload_encoder_sample_age_ms=3.0,
+        nonzero_ic_id_start_wall=None,
+        nonzero_ic_direct_state_wait_start_wall=100.0,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            excite=True,
+            controller_timed_profile=True,
+            timed_profile_actuation_lead_ms=0.0,
+            timed_profile_lead_s=0.25,
+            nonzero_ic_max_payload_queue_delay_ms=25.0,
+            nonzero_ic_direct_state_start=True,
+            nonzero_ic_direct_state_timeout_s=20.0,
+            nonzero_ic_adaptive_frequency=False,
+            nonzero_ic_robust=False,
+            nonzero_ic_five_switch=True,
+            nonzero_ic_two_switch_professor=False,
+        ),
+        phase='wait_peak',
+        get_logger=lambda: _RecordingLogger(),
+    )
+    player._configure_nonzero_ic_schedule = (
+        lambda state_capture_wall_override: calls.update(
+            activation=state_capture_wall_override))
+    player._arm_controller_timed_profile = (
+        lambda start_wall, reference_wall: calls.update(
+            start=start_wall, reference=reference_wall))
+
+    started = AdaptivePaperTdfPlayer._maybe_begin_nonzero_ic_profile(
+        player, now=104.0)
+
+    assert started is False
+    assert calls['activation'] == pytest.approx(104.25)
+    assert calls['start'] == pytest.approx(104.25)
+    assert calls['reference'] == pytest.approx(104.25)
+
+
+def test_direct_state_minimum_wait_prevents_early_arm():
+    calls = {}
+    logger = _RecordingLogger()
+    player = SimpleNamespace(
+        latest_payload_wall=104.0,
+        latest_payload_queue_delay_ms=2.0,
+        latest_payload_encoder_sample_age_ms=3.0,
+        nonzero_ic_id_start_wall=None,
+        nonzero_ic_direct_state_wait_start_wall=100.0,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            excite=True,
+            controller_timed_profile=True,
+            timed_profile_actuation_lead_ms=0.0,
+            timed_profile_lead_s=0.25,
+            nonzero_ic_max_payload_queue_delay_ms=25.0,
+            nonzero_ic_direct_state_start=True,
+            nonzero_ic_direct_state_min_wait_s=8.0,
+            nonzero_ic_direct_state_timeout_s=20.0,
+            nonzero_ic_adaptive_frequency=False,
+            nonzero_ic_robust=False,
+            nonzero_ic_five_switch=True,
+            nonzero_ic_two_switch_professor=False,
+        ),
+        phase='wait_peak',
+        _last_nonzero_ic_wait_log_wall=-math.inf,
+        _last_nonzero_ic_wait_reason='',
+        get_logger=lambda: logger,
+    )
+    player._configure_nonzero_ic_schedule = (
+        lambda **_kwargs: calls.update(configured=True))
+    player._arm_controller_timed_profile = (
+        lambda *_args: calls.update(armed=True))
+
+    started = AdaptivePaperTdfPlayer._maybe_begin_nonzero_ic_profile(
+        player, now=104.0)
+
+    assert started is False
+    assert calls == {}
+    assert 'settling delay' in logger.messages[-1]
+
+
+def test_fixed_model_five_switch_schedule_logs_without_frequency_fit(
+    monkeypatch,
+):
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'nonzero-ic',
+        '--axis', 'x',
+        '--target-distance-mm', '375',
+        '--vmax-mm-s', '500',
+        '--max-travel-mm', '425',
+        '--workspace-min-mm', '0',
+        '--workspace-max-mm', '1150',
+        '--workspace-margin-mm', '5',
+        '--nonzero-ic-max-command-speed-mm-s', '500',
+        '--no-nonzero-ic-adaptive-frequency',
+        '--nonzero-ic-omega-rad-s', '3.3',
+        '--nonzero-ic-five-switch',
+        '--nonzero-ic-five-switch-delay-s', '5.292467389',
+        '--excite',
+    ])
+    args = parse_args()
+    logger = _RecordingLogger()
+    player = SimpleNamespace(
+        args=args,
+        direction=1.0,
+        vmax_abs_mm_s=500.0,
+        tf=0.75,
+        nonzero_ic_id_start_wall=100.0,
+        nonzero_ic_id_start_payload_time=50.0,
+        nonzero_ic_id_start_measured_swing_mm=108.095,
+        nonzero_ic_id_start_measured_payload_velocity_mm_s=0.0,
+        latest_cart_state_sample=GantryStateSample(
+            rx_wall=0.0, stamp=0.0, x=0.03, y=0.0, vx=0.0, vy=0.0),
+        latest_gantry_state_sample=None,
+        nonzero_ic_predicted_command_start_swing_mm=None,
+        nonzero_ic_predicted_command_start_payload_velocity_mm_s=None,
+        get_logger=lambda: logger,
+    )
+
+    capture_wall = AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+        player, state_capture_wall_override=105.292467389)
+
+    assert capture_wall == pytest.approx(105.292467389)
+    assert player.schedule.source == 'nonzero_ic_five_switch'
+    assert getattr(player, 'nonzero_ic_frequency_estimate', None) is None
+    assert player.nonzero_ic_five_switch_solution.minimum_gain >= 0.0
+    assert any('gain_range=[0.000000, 0.662222]' in m for m in logger.messages)
+
+
+def test_direct_five_switch_uses_live_command_start_state_without_delay(
+    monkeypatch,
+):
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'nonzero-ic',
+        '--axis', 'x',
+        '--target-distance-mm', '375',
+        '--vmax-mm-s', '500',
+        '--max-travel-mm', '425',
+        '--workspace-min-mm', '0',
+        '--workspace-max-mm', '1150',
+        '--workspace-margin-mm', '5',
+        '--nonzero-ic-max-command-speed-mm-s', '500',
+        '--no-nonzero-ic-adaptive-frequency',
+        '--nonzero-ic-omega-rad-s', '3.3',
+        '--nonzero-ic-five-switch',
+        '--nonzero-ic-direct-state-start',
+        '--no-controller-timed-profile',
+        '--no-nonzero-ic-start-at-peak',
+        '--excite',
+    ])
+    args = parse_args()
+    player = SimpleNamespace(
+        args=args,
+        direction=1.0,
+        vmax_abs_mm_s=500.0,
+        tf=0.75,
+        nonzero_ic_id_start_wall=None,
+        latest_swing_mm=20.0,
+        latest_payload_rel_vx_mm_s=350.0,
+        latest_payload_rel_vy_mm_s=0.0,
+        latest_cart_state_sample=GantryStateSample(
+            rx_wall=0.0, stamp=0.0, x=0.03, y=0.0, vx=0.0, vy=0.0),
+        latest_gantry_state_sample=None,
+        nonzero_ic_predicted_command_start_swing_mm=None,
+        nonzero_ic_predicted_command_start_payload_velocity_mm_s=None,
+        get_logger=lambda: _RecordingLogger(),
+    )
+
+    capture_wall = AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+        player, state_capture_wall_override=100.0)
+
+    assert capture_wall == pytest.approx(100.0)
+    assert player.nonzero_ic_initial_swing_mm == pytest.approx(20.0)
+    assert player.nonzero_ic_initial_payload_velocity_mm_s == pytest.approx(350.0)
+    assert player.nonzero_ic_initial_delay_s == pytest.approx(0.0)
+    assert player.schedule.source == 'nonzero_ic_five_switch'
+
+
+def test_direct_five_switch_gates_projection_then_uses_exact_target_state(
+    monkeypatch,
+):
+    omega = 3.6
+    lead_s = 0.25
+    target_x_mm = 20.0
+    target_v_mm_s = 350.0
+    gated_x_mm = 18.0
+    gated_v_mm_s = 370.0
+    phase = omega * lead_s
+    measured_x_mm = (
+        gated_x_mm * math.cos(phase)
+        - gated_v_mm_s * math.sin(phase) / omega)
+    measured_v_mm_s = (
+        omega * gated_x_mm * math.sin(phase)
+        + gated_v_mm_s * math.cos(phase))
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'nonzero-ic', '--axis', 'x',
+        '--target-distance-mm', '375', '--vmax-mm-s', '500',
+        '--max-travel-mm', '425', '--workspace-min-mm', '0',
+        '--workspace-max-mm', '1150', '--workspace-margin-mm', '5',
+        '--nonzero-ic-max-command-speed-mm-s', '500',
+        '--no-nonzero-ic-adaptive-frequency',
+        '--nonzero-ic-omega-rad-s', '3.3',
+        '--nonzero-ic-five-switch', '--nonzero-ic-direct-state-start',
+        '--nonzero-ic-direct-use-target-state',
+        '--no-nonzero-ic-start-at-peak', '--excite',
+        '--excite-omega-rad-s', '3.6',
+    ])
+    monkeypatch.setattr(
+        'adaptive_paper_tdf_player.time.monotonic', lambda: 100.0)
+    player = SimpleNamespace(
+        args=parse_args(), direction=1.0, vmax_abs_mm_s=500.0, tf=0.75,
+        nonzero_ic_id_start_wall=None,
+        latest_swing_mm=measured_x_mm,
+        latest_payload_rel_vx_mm_s=measured_v_mm_s,
+        latest_payload_rel_vy_mm_s=0.0,
+        latest_payload_rel_raw_vx_mm_s=measured_v_mm_s,
+        latest_payload_queue_delay_ms=0.0,
+        latest_payload_encoder_sample_age_ms=0.0,
+        latest_cart_state_sample=GantryStateSample(
+            rx_wall=0.0, stamp=0.0, x=0.03, y=0.0, vx=0.0, vy=0.0),
+        latest_gantry_state_sample=None,
+        nonzero_ic_predicted_command_start_swing_mm=None,
+        nonzero_ic_predicted_command_start_payload_velocity_mm_s=None,
+        get_logger=lambda: _RecordingLogger(),
+    )
+
+    AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+        player, state_capture_wall_override=100.0 + lead_s)
+
+    assert player.nonzero_ic_initial_swing_mm == pytest.approx(target_x_mm)
+    assert player.nonzero_ic_initial_payload_velocity_mm_s == pytest.approx(
+        target_v_mm_s)
+    assert player.nonzero_ic_predicted_command_start_swing_mm == pytest.approx(
+        gated_x_mm)
+    assert (
+        player.nonzero_ic_predicted_command_start_payload_velocity_mm_s
+        == pytest.approx(gated_v_mm_s)
+    )
+    assert player.nonzero_ic_initial_delay_s == pytest.approx(0.0)
+
+
+def test_direct_five_switch_waits_outside_live_state_window(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'nonzero-ic',
+        '--axis', 'x',
+        '--target-distance-mm', '375',
+        '--vmax-mm-s', '500',
+        '--nonzero-ic-max-command-speed-mm-s', '500',
+        '--no-nonzero-ic-adaptive-frequency',
+        '--nonzero-ic-omega-rad-s', '3.3',
+        '--nonzero-ic-five-switch',
+        '--nonzero-ic-direct-state-start',
+        '--no-controller-timed-profile',
+        '--no-nonzero-ic-start-at-peak',
+        '--excite',
+    ])
+    player = SimpleNamespace(
+        args=parse_args(),
+        direction=1.0,
+        vmax_abs_mm_s=500.0,
+        tf=0.75,
+        nonzero_ic_id_start_wall=None,
+        latest_swing_mm=40.0,
+        latest_payload_rel_vx_mm_s=350.0,
+        latest_payload_rel_vy_mm_s=0.0,
+        latest_cart_state_sample=GantryStateSample(
+            rx_wall=0.0, stamp=0.0, x=0.03, y=0.0, vx=0.0, vy=0.0),
+        latest_gantry_state_sample=None,
+    )
+
+    with pytest.raises(NonzeroIcNotReady, match='measured command-start state'):
+        AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+            player, state_capture_wall_override=100.0)
+
+
+
+def test_paper_schedule_uses_captured_id_start_state_not_fitted_phase(monkeypatch):
+    estimate = FreeSwingFrequencyEstimate(
+        omega_n_rad_s=3.28,
+        offset_mm=-0.6,
+        cosine_coefficient_mm=276.6,
+        sine_coefficient_mm=-123.8 / 3.28,
+        amplitude_mm=279.2,
+        rmse_mm=3.1,
+        normalized_rmse=0.011,
+        reference_time_s=100.0,
+        window_duration_s=4.0,
+        sample_count=400,
+    )
+    arguments = {}
+
+    def capture_solver(**kwargs):
+        arguments.update(kwargs)
+        raise ValueError('captured solver arguments')
+
+    monkeypatch.setattr(
+        sys.modules[AdaptivePaperTdfPlayer.__module__],
+        'solve_nonzero_ic_shaper', capture_solver)
+    player = SimpleNamespace(
+        latest_payload_time=104.0,
+        latest_payload_wall=204.0,
+        payload_clock_offset_s=100.0,
+        nonzero_ic_id_start_wall=200.0,
+        nonzero_ic_id_start_payload_time=100.0,
+        nonzero_ic_id_start_measured_swing_mm=279.8,
+        nonzero_ic_id_start_measured_payload_velocity_mm_s=7.6,
+        args=SimpleNamespace(
+            nonzero_ic_adaptive_frequency=True,
+            nonzero_ic_robust=False,
+            controller_timed_profile=True,
+            timed_profile_actuation_lead_ms=0.0,
+            initial_swing_mm=None,
+            initial_payload_velocity_mm_s=None,
+            nonzero_ic_start_at_peak=True,
+            nonzero_ic_finite_amplitude_correction=False,
+            nonzero_ic_shaper_frequency_scale=1.0,
+            nonzero_ic_shaper_omega_rad_s=0.0,
+            nonzero_ic_max_command_speed_mm_s=750.0,
+        ),
+        direction=1.0,
+        vmax_abs_mm_s=750.0,
+        tf=1100.0 / 750.0,
+    )
+    player._update_nonzero_ic_frequency_estimate = lambda: estimate
+
+    with pytest.raises(ValueError, match='captured solver arguments'):
+        AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+            player, state_capture_wall_override=205.0)
+
+    assert arguments['initial_swing_mm'] == pytest.approx(279.8)
+    assert arguments['initial_payload_velocity_mm_s'] == pytest.approx(7.6)
+    assert arguments['initial_delay_s'] == pytest.approx(5.0)
+    assert arguments['omega_n_rad_s'] == pytest.approx(3.28)
 
 
 def test_nonzero_profile_uses_state_capture_time_not_pre_fit_timer_time():
@@ -1004,6 +1830,7 @@ def test_controller_profile_lead_does_not_change_fitted_peak_state():
             timed_profile_lead_s=0.25,
             timed_profile_actuation_lead_ms=25.0,
             nonzero_ic_max_payload_queue_delay_ms=5.0,
+            nonzero_ic_robust=True,
         ),
         phase='wait_peak',
         get_logger=lambda: Logger(),
@@ -1037,6 +1864,141 @@ def test_controller_profile_lead_does_not_change_fitted_peak_state():
     assert calls['state_capture'] == pytest.approx(12.0)
     assert calls['peak'] == pytest.approx(12.0)
     assert calls['start'] == pytest.approx(11.975)
+
+
+def test_nonrobust_controller_start_does_not_wait_for_a_second_peak():
+    calls = {}
+    player = SimpleNamespace(
+        latest_payload_wall=10.0,
+        latest_payload_queue_delay_ms=0.5,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            excite=False,
+            controller_timed_profile=True,
+            timed_profile_lead_s=0.25,
+            timed_profile_actuation_lead_ms=25.0,
+            nonzero_ic_max_payload_queue_delay_ms=5.0,
+            nonzero_ic_robust=False,
+        ),
+        phase='wait_peak',
+        get_logger=lambda: _RecordingLogger(),
+    )
+    player._next_positive_peak_wall = lambda *_args: pytest.fail(
+        'nonrobust paper path must not select a second peak')
+    player._configure_nonzero_ic_schedule = lambda state_capture_wall_override: (
+        calls.update(activation=state_capture_wall_override)
+    )
+    player._arm_controller_timed_profile = lambda start_wall, reference_wall: (
+        calls.update(start=start_wall, reference=reference_wall)
+    )
+
+    started = AdaptivePaperTdfPlayer._maybe_begin_nonzero_ic_profile(
+        player, now=10.0)
+
+    assert started is False
+    assert calls['activation'] == pytest.approx(10.275)
+    assert calls['reference'] == pytest.approx(10.275)
+    assert calls['start'] == pytest.approx(10.25)
+
+def test_nonrobust_controller_start_is_fixed_five_seconds_after_id_start():
+    calls = {}
+    player = SimpleNamespace(
+        latest_payload_wall=104.08,
+        latest_payload_queue_delay_ms=12.0,
+        latest_payload_encoder_sample_age_ms=3.0,
+        nonzero_ic_id_start_wall=100.0,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            excite=False,
+            controller_timed_profile=True,
+            tau=4.0,
+            timed_profile_lead_s=1.0,
+            timed_profile_actuation_lead_ms=25.0,
+            nonzero_ic_max_payload_queue_delay_ms=5.0,
+            nonzero_ic_adaptive_frequency=True,
+            nonzero_ic_robust=False,
+        ),
+        phase='wait_peak',
+        get_logger=lambda: _RecordingLogger(),
+    )
+    player._configure_nonzero_ic_schedule = lambda state_capture_wall_override: (
+        calls.update(activation=state_capture_wall_override)
+    )
+    player._arm_controller_timed_profile = lambda start_wall, reference_wall: (
+        calls.update(start=start_wall, reference=reference_wall)
+    )
+
+    started = AdaptivePaperTdfPlayer._maybe_begin_nonzero_ic_profile(
+        player, now=104.08)
+
+    assert started is False
+    assert calls['start'] == pytest.approx(104.975)
+    assert calls['activation'] == pytest.approx(105.0)
+    assert calls['reference'] == pytest.approx(105.0)
+
+
+def test_timestamped_paper_start_rejects_stale_encoder_data():
+    player = SimpleNamespace(
+        latest_payload_wall=104.08,
+        latest_payload_queue_delay_ms=260.0,
+        latest_payload_encoder_sample_age_ms=20.0,
+        nonzero_ic_id_start_wall=100.0,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            excite=False,
+            controller_timed_profile=True,
+            nonzero_ic_adaptive_frequency=True,
+            nonzero_ic_max_payload_queue_delay_ms=5.0,
+            nonzero_ic_robust=False,
+        ),
+        phase='wait_peak',
+        wall_start=None,
+        _last_nonzero_ic_wait_log_wall=-math.inf,
+        _last_nonzero_ic_wait_reason='',
+        get_logger=lambda: _RecordingLogger(),
+    )
+    player._configure_nonzero_ic_schedule = lambda **_kwargs: pytest.fail(
+        'stale timestamped telemetry must not arm the profile')
+
+    started = AdaptivePaperTdfPlayer._maybe_begin_nonzero_ic_profile(
+        player, now=104.08)
+
+    assert started is False
+    assert 'freshness budget' in player._last_nonzero_ic_wait_reason
+
+
+def test_nonrobust_fixed_start_aborts_if_deadline_is_missed():
+    aborted = []
+    player = SimpleNamespace(
+        latest_payload_wall=104.9,
+        latest_payload_queue_delay_ms=0.5,
+        nonzero_ic_id_start_wall=100.0,
+        args=SimpleNamespace(
+            payload_fresh_timeout=0.25,
+            excite=False,
+            controller_timed_profile=True,
+            tau=4.0,
+            timed_profile_lead_s=1.0,
+            timed_profile_actuation_lead_ms=0.0,
+            nonzero_ic_max_payload_queue_delay_ms=5.0,
+            nonzero_ic_robust=False,
+        ),
+        phase='wait_peak',
+        get_logger=lambda: _RecordingLogger(),
+    )
+    player._configure_nonzero_ic_schedule = lambda **_kwargs: pytest.fail(
+        'late schedule must not be solved')
+    player._abort_without_estimate = lambda *_args, **kwargs: (
+        aborted.append(kwargs['reason'])
+    )
+
+    started = AdaptivePaperTdfPlayer._maybe_begin_nonzero_ic_profile(
+        player, now=104.9)
+
+    assert started is False
+    assert player.wall_start == pytest.approx(104.9)
+    assert 'missed fixed ID-start-to-profile deadline' in aborted[0]
+
 
 
 def test_controller_profile_waits_for_a_nonqueued_payload_sample():
@@ -1229,7 +2191,7 @@ def test_runtime_safety_rejects_unhealthy_encoder_and_workspace_margin():
     assert 'workspace margin' in reason
 
 
-def test_excite_phase_hands_off_to_id_hold_on_convergence():
+def test_excite_phase_hands_off_to_id_start_peak_wait_on_convergence():
     published = []
 
     class FakeExciter:
@@ -1271,8 +2233,8 @@ def test_excite_phase_hands_off_to_id_hold_on_convergence():
 
     AdaptivePaperTdfPlayer._run_excite_phase(player, now=100.5)
 
-    assert player.phase == 'id_hold'
-    assert player.id_hold_start_wall == pytest.approx(100.5)
+    assert player.phase == 'wait_id_peak'
+    assert player.id_hold_start_wall is None
     assert published == [(0.0, 0.0)]
     assert player._latest_excite_cmd.converged
 
@@ -1401,6 +2363,34 @@ def test_check_args_accepts_a_valid_excite_invocation(monkeypatch):
     assert check_args(parse_args()) is True
 
 
+def test_check_args_accepts_controller_timed_coupling_id(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'coupling-id',
+        '--target-distance-mm', '97.5',
+        '--vmax-mm-s', '150',
+        '--max-travel-mm', '130',
+        '--timed-profile-lead-s', '1.0',
+    ])
+
+    args = parse_args()
+    assert check_args(args) is True
+    assert args.profile == 'coupling-id'
+
+
+def test_check_args_rejects_coupling_id_without_controller_timing(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'coupling-id',
+        '--target-distance-mm', '97.5',
+        '--vmax-mm-s', '150',
+        '--max-travel-mm', '130',
+        '--no-controller-timed-profile',
+    ])
+
+    assert check_args(parse_args()) is False
+
+
 def test_check_args_accepts_independent_frequency_and_timing_controls(monkeypatch):
     monkeypatch.setattr(
         sys,
@@ -1415,7 +2405,7 @@ def test_check_args_accepts_independent_frequency_and_timing_controls(monkeypatc
     assert check_args(args) is True
     assert args.nonzero_ic_shaper_frequency_scale == pytest.approx(1.01)
     assert args.timed_profile_actuation_lead_ms == pytest.approx(25.0)
-    assert args.nonzero_ic_max_payload_queue_delay_ms == pytest.approx(5.0)
+    assert args.nonzero_ic_max_payload_queue_delay_ms == pytest.approx(15.0)
 
 
 def test_check_args_accepts_opt_in_finite_amplitude_correction(monkeypatch):
@@ -1453,6 +2443,190 @@ def test_check_args_accepts_opt_in_robust_nonzero_ic(monkeypatch):
     assert check_args(args) is True
     assert args.nonzero_ic_robust is True
     assert args.nonzero_ic_robust_band_fraction == pytest.approx(0.05)
+
+
+def test_check_args_accepts_separate_nonzero_ic_five_switch_mode(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv('--nonzero-ic-five-switch'),
+    )
+    args = parse_args()
+
+    assert check_args(args) is True
+    assert args.nonzero_ic_five_switch is True
+    assert args.nonzero_ic_robust is False
+    assert args.nonzero_ic_five_switch_allow_reversal is False
+
+
+def test_check_args_accepts_fixed_model_five_switch_trial(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-five-switch',
+            '--no-nonzero-ic-adaptive-frequency',
+            '--nonzero-ic-omega-rad-s', '3.3',
+            '--nonzero-ic-five-switch-delay-s', '5.292467389',
+        ),
+    )
+    args = parse_args()
+
+    assert check_args(args) is True
+    assert args.nonzero_ic_adaptive_frequency is False
+    assert args.nonzero_ic_five_switch_delay_s == pytest.approx(5.292467389)
+
+
+def test_check_args_accepts_fixed_model_professor_two_switch_trial(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-two-switch-professor',
+            '--no-nonzero-ic-adaptive-frequency',
+            '--nonzero-ic-omega-rad-s', '3.29867226',
+            '--nonzero-ic-two-switch-delay-s', '3.389813516',
+        ),
+    )
+    args = parse_args()
+
+    assert check_args(args) is True
+    assert args.nonzero_ic_two_switch_professor is True
+    assert args.nonzero_ic_adaptive_frequency is False
+    assert args.nonzero_ic_two_switch_delay_s == pytest.approx(3.389813516)
+
+
+def test_check_args_accepts_peak_started_three_segment_reversal(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-three-segment-reversal',
+            '--no-nonzero-ic-adaptive-frequency',
+            '--nonzero-ic-omega-rad-s', '3.678',
+            '--controller-timed-profile',
+            '--nonzero-ic-start-at-peak',
+        ),
+    )
+    args = parse_args()
+
+    assert check_args(args) is True
+    assert args.nonzero_ic_three_segment_reversal is True
+    assert args.nonzero_ic_adaptive_frequency is False
+    assert fixed_model_delay_s(args) == pytest.approx(2.0 * math.pi / 3.678)
+
+
+@pytest.mark.parametrize(
+    'method_flag',
+    ['--nonzero-ic-two-switch-professor', '--nonzero-ic-five-switch'],
+)
+def test_check_args_accepts_direct_measured_state_professor_trial(
+    monkeypatch,
+    method_flag,
+):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            method_flag,
+            '--no-nonzero-ic-adaptive-frequency',
+            '--nonzero-ic-omega-rad-s', '3.3',
+            '--nonzero-ic-direct-state-start',
+            '--no-controller-timed-profile',
+            '--no-nonzero-ic-start-at-peak',
+            '--nonzero-ic-direct-target-swing-mm', '20',
+            '--nonzero-ic-direct-target-velocity-mm-s', '350',
+        ),
+    )
+
+    args = parse_args()
+    assert check_args(args) is True
+    assert args.nonzero_ic_direct_state_start is True
+    assert args.nonzero_ic_direct_target_swing_mm == pytest.approx(20.0)
+    assert args.nonzero_ic_direct_target_velocity_mm_s == pytest.approx(350.0)
+    assert args.nonzero_ic_direct_state_min_wait_s == pytest.approx(0.0)
+    assert args.nonzero_ic_direct_fit_window_s == pytest.approx(0.0)
+
+
+def test_check_args_accepts_controller_timed_direct_state_trial(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-five-switch',
+            '--no-nonzero-ic-adaptive-frequency',
+            '--nonzero-ic-omega-rad-s', '3.3',
+            '--nonzero-ic-direct-state-start',
+            '--nonzero-ic-direct-use-target-state',
+            '--controller-timed-profile',
+            '--no-nonzero-ic-start-at-peak',
+            '--timed-profile-lead-s', '0.25',
+        ),
+    )
+
+    args = parse_args()
+    assert check_args(args) is True
+    assert args.controller_timed_profile is True
+    assert args.nonzero_ic_direct_use_target_state is True
+
+
+def test_check_args_rejects_direct_state_start_with_peak_or_delay(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-five-switch',
+            '--no-nonzero-ic-adaptive-frequency',
+            '--nonzero-ic-omega-rad-s', '3.3',
+            '--nonzero-ic-direct-state-start',
+            '--no-controller-timed-profile',
+            '--nonzero-ic-five-switch-delay-s', '1.0',
+        ),
+    )
+
+    assert check_args(parse_args()) is False
+
+
+def test_check_args_rejects_fixed_model_five_switch_without_delay(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-five-switch',
+            '--no-nonzero-ic-adaptive-frequency',
+            '--nonzero-ic-omega-rad-s', '3.3',
+        ),
+    )
+
+    assert check_args(parse_args()) is False
+
+
+def test_check_args_rejects_mixing_five_switch_and_optimizer_modes(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-five-switch',
+            '--nonzero-ic-robust',
+        ),
+    )
+    assert check_args(parse_args()) is False
+
+
+def test_check_args_rejects_knot_compensation_for_exact_five_switch_mode(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        _excite_argv(
+            '--nonzero-ic-five-switch',
+            '--timed-profile-delay-compensation',
+        ),
+    )
+    assert check_args(parse_args()) is False
 
 
 def test_check_args_rejects_short_controller_lead_for_robust_nonzero_ic(

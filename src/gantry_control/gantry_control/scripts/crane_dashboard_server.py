@@ -1297,6 +1297,7 @@ class CraneDashboardServer(Node):
             'cd /home/sanjay/crane_ws\n'
             'source install/setup.bash\n'
             'ros2 run gantry_control payload_stabilizer.py '
+            '--rate-hz 200 '
             f'--log-csv {csv_path}'
         )
         cmd = ['bash', '-lc', command_text]
@@ -1626,7 +1627,10 @@ def main(args=None) -> None:
     global dashboard_node
     rclpy.init(args=args)
     dashboard_node = CraneDashboardServer()
-    executor = MultiThreadedExecutor(num_threads=8)
+    # The dashboard callbacks are short. Eight Python executor workers consumed
+    # nearly one CPU core while contending on the GIL at high encoder rates;
+    # two workers retain service-response concurrency without that overhead.
+    executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(dashboard_node)
 
     port = dashboard_node.dashboard_port

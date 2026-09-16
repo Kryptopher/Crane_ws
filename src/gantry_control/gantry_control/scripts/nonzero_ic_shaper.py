@@ -44,13 +44,46 @@ class NonzeroIcShaper:
         """Return the commanded velocity as a fraction of maximum speed."""
         if not math.isfinite(time_s) or time_s < 0.0:
             return 0.0
-        if time_s < self.switch_time_s:
-            return self.A0
-        if time_s < self.move_duration_s:
-            return self.A0 + self.A1
-        if time_s < self.duration_s:
-            return self.A1
-        return 0.0
+        gain = 0.0
+        for event_time, event_gain in self.gain_events():
+            if time_s < event_time:
+                break
+            gain = event_gain
+        return gain
+
+    def gain_events(self) -> tuple[tuple[float, float], ...]:
+        """Return two shifted rectangular pulses as a merged staircase.
+
+        This is equivalent to the professor's MATLAB expression
+        ``((t>=T)-(t>=T+Tp))*A.'`` and remains correct when the second pulse
+        starts after the first pulse has ended.
+        """
+        changes = sorted((
+            (0.0, self.A0),
+            (self.switch_time_s, self.A1),
+            (self.move_duration_s, -self.A0),
+            (self.move_duration_s + self.switch_time_s, -self.A1),
+        ))
+        events: list[tuple[float, float]] = []
+        gain = 0.0
+        index = 0
+        while index < len(changes):
+            event_time = changes[index][0]
+            while (
+                index < len(changes)
+                and math.isclose(
+                    changes[index][0], event_time,
+                    rel_tol=0.0, abs_tol=1.0e-10,
+                )
+            ):
+                gain += changes[index][1]
+                index += 1
+            if abs(gain) < 1.0e-12:
+                gain = 0.0
+            elif abs(gain - 1.0) < 1.0e-12:
+                gain = 1.0
+            events.append((event_time, gain))
+        return tuple(events)
 
 
 @dataclass(frozen=True)
@@ -139,6 +172,247 @@ class RobustNonzeroIcShaper:
 
 
 @dataclass(frozen=True)
+class NonzeroIcFiveSwitchShaper:
+    """Exact fixed-phase, derivative-zero NZIC shaper.
+
+    Five equal-duration rectangular velocity pulses start at phases
+    [0, pi/2, pi, 3*pi/2, 2*pi]. Their analytical amplitudes may be
+    negative; this class reports the resulting cumulative velocity levels
+    without modifying or optimizing the supplied formulation.
+    """
+
+    impulse_times_s: tuple[float, float, float, float, float]
+    amplitudes: tuple[float, float, float, float, float]
+    move_duration_s: float
+    omega_n_rad_s: float
+    initial_swing_mm: float
+    initial_payload_velocity_mm_s: float
+    initial_delay_s: float
+    terminal_position_residual_mm: float
+    terminal_velocity_residual_mm_s: float
+    derivative_condition_error: float
+
+    @property
+    def duration_s(self) -> float:
+        return self.move_duration_s + self.impulse_times_s[-1]
+
+    @property
+    def tail_s(self) -> float:
+        return self.impulse_times_s[-1]
+
+    def gain_events(self) -> tuple[tuple[float, float], ...]:
+        """Return the exact cumulative velocity/vmax staircase."""
+        changes: list[tuple[float, float]] = []
+        for delay_s, amplitude in zip(self.impulse_times_s, self.amplitudes):
+            changes.append((delay_s, amplitude))
+            changes.append((self.move_duration_s + delay_s, -amplitude))
+        changes.sort(key=lambda item: item[0])
+
+        events: list[tuple[float, float]] = []
+        gain = 0.0
+        index = 0
+        while index < len(changes):
+            event_time = changes[index][0]
+            while (
+                index < len(changes)
+                and math.isclose(
+                    changes[index][0], event_time,
+                    rel_tol=0.0, abs_tol=1.0e-10,
+                )
+            ):
+                gain += changes[index][1]
+                index += 1
+            if abs(gain) < 1.0e-12:
+                gain = 0.0
+            events.append((event_time, gain))
+        return tuple(events)
+
+    @property
+    def minimum_gain(self) -> float:
+        return min(gain for _, gain in self.gain_events())
+
+    @property
+    def maximum_gain(self) -> float:
+        return max(gain for _, gain in self.gain_events())
+
+    @property
+    def is_forward_only(self) -> bool:
+        return (
+            self.minimum_gain >= -1.0e-10
+            and self.maximum_gain <= 1.0 + 1.0e-10
+        )
+
+
+@dataclass(frozen=True)
+class NonzeroIcThreeSegmentReversal:
+    """Exact three-segment NZIC schedule with bounded reversal allowed."""
+
+    segment_duration_s: float
+    velocities_mm_s: tuple[float, float, float]
+    omega_n_rad_s: float
+    initial_swing_mm: float
+    initial_payload_velocity_mm_s: float
+    initial_delay_s: float
+    target_distance_mm: float
+    event_positions_mm: tuple[float, float, float, float]
+    terminal_position_residual_mm: float
+    terminal_velocity_residual_mm_s: float
+
+    @property
+    def duration_s(self) -> float:
+        return 3.0 * self.segment_duration_s
+
+    @property
+    def tail_s(self) -> float:
+        return self.duration_s
+
+    def velocity_events(self) -> tuple[tuple[float, float], ...]:
+        dt = self.segment_duration_s
+        return (
+            (0.0, self.velocities_mm_s[0]),
+            (dt, self.velocities_mm_s[1]),
+            (2.0 * dt, self.velocities_mm_s[2]),
+            (3.0 * dt, 0.0),
+        )
+
+
+def solve_nonzero_ic_three_segment_reversal(
+    *,
+    initial_swing_mm: float,
+    initial_payload_velocity_mm_s: float,
+    target_distance_mm: float,
+    maximum_speed_mm_s: float,
+    omega_n_rad_s: float,
+    initial_delay_s: float = 0.0,
+    minimum_segment_duration_s: float | None = None,
+    maximum_segment_duration_s: float = 2.0,
+    search_count: int = 6001,
+    residual_tolerance: float = 1.0e-7,
+) -> NonzeroIcThreeSegmentReversal:
+    """Find the fastest exact equal-duration forward/back/forward schedule.
+
+    For a candidate segment duration, the three velocity levels are the
+    unique solution of three linear equations: exact trolley travel and zero
+    terminal modal position/velocity. Candidate durations are searched from
+    short to long and the first speed-bounded solution is returned.
+    """
+    values = (
+        initial_swing_mm,
+        initial_payload_velocity_mm_s,
+        target_distance_mm,
+        maximum_speed_mm_s,
+        omega_n_rad_s,
+        initial_delay_s,
+        maximum_segment_duration_s,
+        residual_tolerance,
+    )
+    if not all(math.isfinite(float(value)) for value in values):
+        raise ValueError('three-segment reversal inputs must be finite')
+    if target_distance_mm <= 0.0 or maximum_speed_mm_s <= 0.0:
+        raise ValueError('distance and maximum speed must be positive')
+    if omega_n_rad_s <= 0.0 or initial_delay_s < 0.0:
+        raise ValueError('omega must be positive and delay nonnegative')
+    if search_count < 10 or residual_tolerance <= 0.0:
+        raise ValueError('invalid reversal search count or residual tolerance')
+    lower = (
+        target_distance_mm / (3.0 * maximum_speed_mm_s)
+        if minimum_segment_duration_s is None
+        else float(minimum_segment_duration_s)
+    )
+    if lower <= 0.0:
+        raise ValueError('invalid three-segment duration bounds')
+    if maximum_segment_duration_s <= lower:
+        raise ValueError(
+            'no exact three-segment reversal schedule satisfies the speed bound '
+            'within the configured duration range')
+
+    delay_phase = omega_n_rad_s * initial_delay_s
+    activation_swing = (
+        initial_swing_mm * math.cos(delay_phase)
+        + initial_payload_velocity_mm_s * math.sin(delay_phase) / omega_n_rad_s
+    )
+    activation_velocity = (
+        -omega_n_rad_s * initial_swing_mm * math.sin(delay_phase)
+        + initial_payload_velocity_mm_s * math.cos(delay_phase)
+    )
+    modal_target = activation_velocity + 1j * omega_n_rad_s * activation_swing
+
+    selected: tuple[float, np.ndarray] | None = None
+    for dt in np.linspace(lower, maximum_segment_duration_s, search_count):
+        edges = np.arange(4, dtype=float) * dt
+        modal_columns = (
+            np.exp(-1j * omega_n_rad_s * edges[:-1])
+            - np.exp(-1j * omega_n_rad_s * edges[1:])
+        )
+        matrix = np.vstack((
+            np.full(3, dt),
+            modal_columns.real,
+            modal_columns.imag,
+        ))
+        if np.linalg.cond(matrix) > 1.0e10:
+            continue
+        try:
+            velocities = np.linalg.solve(
+                matrix,
+                np.asarray((
+                    target_distance_mm,
+                    modal_target.real,
+                    modal_target.imag,
+                )),
+            )
+        except np.linalg.LinAlgError:
+            continue
+        if np.max(np.abs(velocities)) <= maximum_speed_mm_s + 1.0e-9:
+            selected = float(dt), velocities
+            break
+    if selected is None:
+        raise ValueError(
+            'no exact three-segment reversal schedule satisfies the speed bound')
+
+    dt, velocities = selected
+    positions = np.concatenate((
+        np.asarray((0.0,)),
+        np.cumsum(velocities * dt),
+    ))
+    edge_times = np.arange(4, dtype=float) * dt
+    velocity_steps = np.diff(np.concatenate((
+        np.asarray((0.0,)), velocities, np.asarray((0.0,)),
+    )))
+    terminal_modal = np.exp(1j * omega_n_rad_s * edge_times[-1]) * (
+        modal_target
+        - np.sum(
+            velocity_steps * np.exp(-1j * omega_n_rad_s * edge_times)
+        )
+    )
+    terminal_velocity = float(terminal_modal.real)
+    terminal_position = float(terminal_modal.imag / omega_n_rad_s)
+    scale = max(
+        abs(activation_swing),
+        abs(activation_velocity) / omega_n_rad_s,
+        maximum_speed_mm_s / omega_n_rad_s,
+        1.0,
+    )
+    if max(
+        abs(float(positions[-1]) - target_distance_mm) / max(target_distance_mm, 1.0),
+        abs(terminal_position) / scale,
+        abs(terminal_velocity) / omega_n_rad_s / scale,
+    ) > residual_tolerance:
+        raise ValueError('three-segment reversal terminal verification failed')
+
+    return NonzeroIcThreeSegmentReversal(
+        segment_duration_s=dt,
+        velocities_mm_s=tuple(float(value) for value in velocities),
+        omega_n_rad_s=float(omega_n_rad_s),
+        initial_swing_mm=float(initial_swing_mm),
+        initial_payload_velocity_mm_s=float(initial_payload_velocity_mm_s),
+        initial_delay_s=float(initial_delay_s),
+        target_distance_mm=float(target_distance_mm),
+        event_positions_mm=tuple(float(value) for value in positions),
+        terminal_position_residual_mm=terminal_position,
+        terminal_velocity_residual_mm_s=terminal_velocity,
+    )
+
+@dataclass(frozen=True)
 class FreeSwingFrequencyEstimate:
     """Zero-damping sinusoid fitted to a stationary-trolley swing window."""
 
@@ -167,6 +441,62 @@ class FreeSwingFrequencyEstimate:
             + self.sine_coefficient_mm * cosine
         )
         return position_mm, velocity_mm_s
+
+
+def fit_free_swing_at_fixed_frequency(
+    samples: Iterable[tuple[float, float]],
+    omega_rad_s: float,
+) -> FreeSwingFrequencyEstimate:
+    """Fit offset/cosine/sine coefficients at a prescribed frequency.
+
+    This is intended for direct-state hardware gates.  Position history is
+    considerably less noisy than a one-sample encoder derivative, while the
+    experiment still keeps the plant-state frequency separate from the
+    deliberately mismatched shaper-design frequency.
+    """
+    if not math.isfinite(omega_rad_s) or omega_rad_s <= 0.0:
+        raise ValueError('fixed fit frequency must be positive and finite')
+    finite_samples = [
+        (float(time_s), float(position_mm))
+        for time_s, position_mm in samples
+        if math.isfinite(time_s) and math.isfinite(position_mm)
+    ]
+    if len(finite_samples) < 6:
+        raise ValueError('fixed-frequency swing fit needs at least 6 samples')
+    finite_samples.sort(key=lambda item: item[0])
+    times = np.asarray([item[0] for item in finite_samples], dtype=float)
+    positions = np.asarray([item[1] for item in finite_samples], dtype=float)
+    reference_time_s = float(times[-1])
+    relative_times = times - reference_time_s
+    if relative_times[-1] - relative_times[0] <= 0.0:
+        raise ValueError('fixed-frequency swing fit needs positive duration')
+    design = np.column_stack((
+        np.ones_like(relative_times),
+        np.cos(omega_rad_s * relative_times),
+        np.sin(omega_rad_s * relative_times),
+    ))
+    coefficients, _, rank, _ = np.linalg.lstsq(
+        design, positions, rcond=None)
+    if rank < 3:
+        raise ValueError('fixed-frequency swing fit is rank deficient')
+    prediction = design @ coefficients
+    residual = positions - prediction
+    offset_mm, cosine_mm, sine_mm = (
+        float(value) for value in coefficients)
+    amplitude_mm = math.hypot(cosine_mm, sine_mm)
+    rmse_mm = float(math.sqrt(np.mean(residual * residual)))
+    return FreeSwingFrequencyEstimate(
+        omega_n_rad_s=float(omega_rad_s),
+        offset_mm=offset_mm,
+        cosine_coefficient_mm=cosine_mm,
+        sine_coefficient_mm=sine_mm,
+        amplitude_mm=amplitude_mm,
+        rmse_mm=rmse_mm,
+        normalized_rmse=rmse_mm / max(amplitude_mm, 1.0e-12),
+        reference_time_s=reference_time_s,
+        window_duration_s=float(times[-1] - times[0]),
+        sample_count=len(times),
+    )
 
 
 @dataclass(frozen=True)
@@ -503,33 +833,38 @@ def _terminal_residuals(
     switch_time_s: float,
     A0: float,
     A1: float,
+    initial_delay_s: float = 0.0,
 ) -> tuple[float, float]:
-    """Evaluate the two terminal equations used by the closed-form design."""
+    """Evaluate the delayed two-pulse profile's terminal relative state."""
     x0 = initial_swing_mm
     v0 = initial_payload_velocity_mm_s
     vmax = maximum_speed_mm_s
     omega = omega_n_rad_s
     tp = move_duration_s
     ts = switch_time_s
+    tau = initial_delay_s
 
-    # The source equations are written as velocity and omega*position
-    # residuals.  Divide the latter by omega to return millimetres.
-    velocity_residual = (
-        -v0
-        + vmax * A0
-        + vmax * A1 * math.cos(omega * ts)
-        - vmax * A0 * math.cos(omega * tp)
-        - vmax * A1 * math.cos(omega * (ts + tp))
+    # State is [payload-minus-trolley position, relative velocity / omega].
+    # A trolley-velocity jump du produces an instantaneous -du/omega jump in
+    # the second state. Propagate the ID-start state and all command edges to
+    # the final edge to verify both zero- and prescribed-delay designs.
+    final_time_s = tau + tp + ts
+    phase = omega * final_time_s
+    position_residual = x0 * math.cos(phase) + (v0 / omega) * math.sin(phase)
+    scaled_velocity_residual = (
+        -x0 * math.sin(phase) + (v0 / omega) * math.cos(phase)
     )
-    omega_position_residual = (
-        -omega * x0
-        + vmax * (
-            -A1 * math.sin(omega * ts)
-            + A0 * math.sin(omega * tp)
-            + A1 * math.sin(omega * (ts + tp))
-        )
-    )
-    return omega_position_residual / omega, velocity_residual
+    for event_time_s, velocity_jump_mm_s in (
+        (tau, A0 * vmax),
+        (tau + ts, A1 * vmax),
+        (tau + tp, -A0 * vmax),
+        (tau + tp + ts, -A1 * vmax),
+    ):
+        remaining_phase = omega * (final_time_s - event_time_s)
+        jump = -velocity_jump_mm_s / omega
+        position_residual += jump * math.sin(remaining_phase)
+        scaled_velocity_residual += jump * math.cos(remaining_phase)
+    return position_residual, omega * scaled_velocity_residual
 
 
 def solve_nonzero_ic_shaper(
@@ -539,12 +874,16 @@ def solve_nonzero_ic_shaper(
     maximum_speed_mm_s: float,
     omega_n_rad_s: float,
     move_duration_s: float,
+    initial_delay_s: float = 0.0,
     maximum_absolute_gain: float | None = None,
+    allow_separated_pulses: bool = False,
     residual_tolerance: float = 1.0e-8,
 ) -> NonzeroIcShaper:
     """Solve the two-impulse nonzero-initial-condition shaper.
 
-    This is the closed-form solution in the supplied MATLAB example.  The
+    This is the closed-form solution in the supplied MATLAB example, extended
+    by the paper's prescribed ``initial_delay_s``. The supplied initial state
+    is always the state at the beginning of that delay. The
     returned command is ``A0*vmax`` until ``Ts``, ``vmax`` until ``tp``, and
     ``A1*vmax`` until ``tp+Ts``.  The supplied equations can legitimately
     return a negative coefficient or one greater than unity.  Set
@@ -557,6 +896,7 @@ def solve_nonzero_ic_shaper(
         'maximum_speed_mm_s': maximum_speed_mm_s,
         'omega_n_rad_s': omega_n_rad_s,
         'move_duration_s': move_duration_s,
+        'initial_delay_s': initial_delay_s,
         'residual_tolerance': residual_tolerance,
     }
     for name, value in values.items():
@@ -568,6 +908,8 @@ def solve_nonzero_ic_shaper(
         raise ValueError('omega_n_rad_s must be positive')
     if move_duration_s <= 0.0:
         raise ValueError('move_duration_s must be positive')
+    if initial_delay_s < 0.0:
+        raise ValueError('initial_delay_s must be nonnegative')
     if residual_tolerance <= 0.0:
         raise ValueError('residual_tolerance must be positive')
     if maximum_absolute_gain is not None and (
@@ -581,6 +923,7 @@ def solve_nonzero_ic_shaper(
     vmax = float(maximum_speed_mm_s)
     omega = float(omega_n_rad_s)
     tp = float(move_duration_s)
+    tau = float(initial_delay_s)
 
     # The zero-state limit of the supplied formula is 0/0.  Its continuous
     # physical solution is the ordinary undamped ZV shaper.
@@ -590,27 +933,29 @@ def solve_nonzero_ic_shaper(
         A0 = 0.5
         A1 = 0.5
     else:
-        phase = omega * tp
-        sin_phase = math.sin(phase)
-        cos_phase = math.cos(phase)
-        alpha_numerator = (
-            -2.0 * vmax
-            + v0
-            + 2.0 * vmax * cos_phase
-            - v0 * cos_phase
-            + omega * x0 * sin_phase
-        )
-        alpha_denominator = (
-            omega * x0
-            - v0 * sin_phase
-            - omega * x0 * cos_phase
-        )
+        pulse_phase = omega * tp
+        pulse_half_sine = math.sin(0.5 * pulse_phase)
+        if abs(pulse_half_sine) <= 1.0e-12:
+            raise ValueError(
+                "nonzero-IC pulse duration is singular at this frequency")
+        delta = omega * (tau + 0.5 * tp)
+        R = (
+            omega * x0 * math.cos(delta) + v0 * math.sin(delta)
+        ) / (2.0 * vmax * pulse_half_sine)
+        I = (
+            omega * x0 * math.sin(delta) - v0 * math.cos(delta)
+        ) / (2.0 * vmax * pulse_half_sine)
+
+        # alpha=(R-1)/I. Keep numerator and denominator separate so atan2
+        # remains well-conditioned when I is small.
+        alpha_numerator = R - 1.0
+        alpha_denominator = I
 
         # This is algebraically atan2(2*alpha/(alpha^2+1),
         # (1-alpha^2)/(alpha^2+1)), but remains well-conditioned when the
         # denominator of alpha approaches zero.
         scale = math.hypot(alpha_numerator, alpha_denominator)
-        if scale <= 1.0e-14 * max(vmax, abs(omega * x0), abs(v0), 1.0):
+        if scale <= 1.0e-14:
             raise ValueError('nonzero-IC phase equation is singular for this move')
         numerator_scaled = alpha_numerator / scale
         denominator_scaled = alpha_denominator / scale
@@ -622,24 +967,23 @@ def solve_nonzero_ic_shaper(
             switch_phase += 2.0 * math.pi
         switch_time_s = switch_phase / omega
 
-        amplitude_denominator = (
-            -math.sin(switch_phase)
-            - sin_phase
-            + sin_phase * math.cos(switch_phase)
-            + math.sin(switch_phase) * cos_phase
-        )
+        amplitude_denominator = math.sin(switch_phase)
         if abs(amplitude_denominator) <= 1.0e-12:
             raise ValueError('nonzero-IC amplitude equation is singular for this move')
-        A1 = (omega * x0 / vmax - sin_phase) / amplitude_denominator
+        A1 = -I / amplitude_denominator
         A0 = 1.0 - A1
 
     time_tolerance_s = 1.0e-10 * max(1.0, tp)
-    if switch_time_s <= 0.0 or switch_time_s > tp + time_tolerance_s:
+    if switch_time_s <= 0.0 or (
+        not allow_separated_pulses
+        and switch_time_s > tp + time_tolerance_s
+    ):
         raise ValueError(
             f'nonzero-IC switch time Ts={switch_time_s:.6f}s is outside '
             f'the monotonic interval (0, tp={tp:.6f}s]'
         )
-    switch_time_s = min(switch_time_s, tp)
+    if not allow_separated_pulses:
+        switch_time_s = min(switch_time_s, tp)
 
     if not (math.isfinite(A0) and math.isfinite(A1)):
         raise ValueError('nonzero-IC solution produced non-finite amplitudes')
@@ -661,6 +1005,7 @@ def solve_nonzero_ic_shaper(
         switch_time_s=switch_time_s,
         A0=A0,
         A1=A1,
+        initial_delay_s=tau,
     )
     residual_scale = max(abs(x0), abs(v0) / omega, vmax / omega, 1.0)
     normalized_residual = max(
@@ -722,6 +1067,158 @@ def _robust_terminal_state(
         ) @ np.asarray((0.0, velocity_jump * float(amplitude)))
     return state
 
+
+def solve_nonzero_ic_five_switch(
+    *,
+    initial_swing_mm: float,
+    initial_payload_velocity_mm_s: float,
+    maximum_speed_mm_s: float,
+    omega_n_rad_s: float,
+    move_duration_s: float,
+    initial_delay_s: float = 0.0,
+    maximum_absolute_gain: float | None = None,
+    require_forward_only: bool = False,
+    residual_tolerance: float = 1.0e-8,
+) -> NonzeroIcFiveSwitchShaper:
+    """Evaluate the exact nonzero-IC five-switch closed form.
+
+    The supplied initial condition is defined at the beginning of
+    initial_delay_s. It is propagated freely to the first command, after
+    which the exact alpha, beta, gamma, delta, fixed phases, and five
+    analytical amplitudes are used without numerical optimization.
+    """
+    values = {
+        'initial_swing_mm': initial_swing_mm,
+        'initial_payload_velocity_mm_s': initial_payload_velocity_mm_s,
+        'maximum_speed_mm_s': maximum_speed_mm_s,
+        'omega_n_rad_s': omega_n_rad_s,
+        'move_duration_s': move_duration_s,
+        'initial_delay_s': initial_delay_s,
+        'residual_tolerance': residual_tolerance,
+    }
+    if any(not math.isfinite(float(value)) for value in values.values()):
+        raise ValueError('nonzero-IC five-switch inputs must be finite')
+    if maximum_speed_mm_s <= 0.0 or omega_n_rad_s <= 0.0:
+        raise ValueError('nonzero-IC five-switch speed and frequency must be positive')
+    if move_duration_s <= 0.0:
+        raise ValueError('nonzero-IC five-switch move duration must be positive')
+    if initial_delay_s < 0.0:
+        raise ValueError('nonzero-IC five-switch initial delay must be nonnegative')
+    if residual_tolerance <= 0.0:
+        raise ValueError('nonzero-IC five-switch residual tolerance must be positive')
+    if maximum_absolute_gain is not None and (
+        not math.isfinite(maximum_absolute_gain)
+        or maximum_absolute_gain <= 0.0
+    ):
+        raise ValueError('maximum absolute gain must be finite and positive')
+
+    omega = float(omega_n_rad_s)
+    vmax = float(maximum_speed_mm_s)
+    pulse_duration = float(move_duration_s)
+    delay = float(initial_delay_s)
+    delay_phase = omega * delay
+    cosine = math.cos(delay_phase)
+    sine = math.sin(delay_phase)
+    activation_swing_mm = (
+        float(initial_swing_mm) * cosine
+        + float(initial_payload_velocity_mm_s) * sine / omega
+    )
+    activation_velocity_mm_s = (
+        -omega * float(initial_swing_mm) * sine
+        + float(initial_payload_velocity_mm_s) * cosine
+    )
+
+    alpha = omega * activation_swing_mm / vmax
+    beta = activation_velocity_mm_s / vmax
+    theta_p = omega * pulse_duration
+    pulse_phasor = 1.0 - np.exp(-1j * theta_p)
+    if abs(pulse_phasor) <= 1.0e-8:
+        raise ValueError(
+            'singular nonzero-IC five-switch pulse: omega*Tp is an integer '
+            'multiple of 2*pi')
+    gamma = (beta + 1j * alpha) / pulse_phasor
+    delta = (
+        theta_p * np.exp(-1j * theta_p) * gamma - alpha
+    ) / pulse_phasor
+    gr, gi = float(gamma.real), float(gamma.imag)
+    dr, di = float(delta.real), float(delta.imag)
+    amplitudes = np.asarray((
+        (1.0 + 3.0 * gr) / 4.0 + gi / 2.0
+        - (dr + di) / (2.0 * math.pi),
+        di / math.pi - 3.0 * gi / 2.0,
+        (1.0 - gr) / 2.0 + gi - di / math.pi,
+        di / math.pi - gi / 2.0,
+        (1.0 - gr) / 4.0 + gi / 2.0
+        + (dr - di) / (2.0 * math.pi),
+    ), dtype=float)
+    phases = np.arange(5, dtype=float) * math.pi / 2.0
+    times = phases / omega
+
+    S = np.sum(amplitudes * np.exp(-1j * phases))
+    D = np.sum(amplitudes * phases * np.exp(-1j * phases))
+    nominal_error = pulse_phasor * S - beta - 1j * alpha
+    derivative_error = (
+        theta_p * np.exp(-1j * theta_p) * S
+        - pulse_phasor * D - alpha
+    )
+    if max(
+        abs(float(np.sum(amplitudes)) - 1.0),
+        abs(nominal_error),
+        abs(derivative_error),
+    ) > residual_tolerance:
+        raise ValueError('nonzero-IC five-switch closed form failed phasor verification')
+
+    terminal = _robust_terminal_state(
+        initial_swing_mm=activation_swing_mm,
+        initial_payload_velocity_mm_s=activation_velocity_mm_s,
+        maximum_speed_mm_s=vmax,
+        omega_rad_s=omega,
+        move_duration_s=pulse_duration,
+        impulse_times_s=times,
+        start_amplitudes=amplitudes,
+        stop_amplitudes=amplitudes,
+    )
+    scale = max(
+        abs(activation_swing_mm),
+        abs(activation_velocity_mm_s) / omega,
+        vmax / omega,
+        1.0,
+    )
+    normalized_terminal = max(
+        abs(float(terminal[0])), abs(float(terminal[1]))
+    ) / scale
+    if normalized_terminal > residual_tolerance:
+        raise ValueError(
+            'nonzero-IC five-switch terminal verification failed: '
+            f'normalized residual={normalized_terminal:.3e}')
+
+    result = NonzeroIcFiveSwitchShaper(
+        impulse_times_s=tuple(float(value) for value in times),
+        amplitudes=tuple(float(value) for value in amplitudes),
+        move_duration_s=pulse_duration,
+        omega_n_rad_s=omega,
+        initial_swing_mm=float(initial_swing_mm),
+        initial_payload_velocity_mm_s=float(initial_payload_velocity_mm_s),
+        initial_delay_s=delay,
+        terminal_position_residual_mm=float(terminal[0]),
+        terminal_velocity_residual_mm_s=float(terminal[1] * omega),
+        derivative_condition_error=float(abs(derivative_error)),
+    )
+    max_gain = max(abs(result.minimum_gain), abs(result.maximum_gain))
+    if maximum_absolute_gain is not None and (
+        max_gain > maximum_absolute_gain + 1.0e-10
+    ):
+        raise ValueError(
+            'nonzero-IC five-switch command exceeds the speed bound: '
+            f'gain range=[{result.minimum_gain:.6f}, '
+            f'{result.maximum_gain:.6f}], maximum absolute gain='
+            f'{maximum_absolute_gain:.6f}')
+    if require_forward_only and not result.is_forward_only:
+        raise ValueError(
+            'nonzero-IC five-switch command is not forward-only: '
+            f'gain range=[{result.minimum_gain:.6f}, '
+            f'{result.maximum_gain:.6f}]')
+    return result
 
 def solve_robust_nonzero_ic_shaper(
     *,

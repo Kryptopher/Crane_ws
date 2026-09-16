@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-encoder_serial_node — Arduino Nano payload encoder bridge.
+encoder_serial_node — Arduino payload encoder bridge.
 
 pitch_count/roll_count are the 21-bit magnetic encoders' absolute shaft
 readings, so they wrap: the firmware reports them sign-extended into
@@ -25,6 +25,13 @@ fields are published as NaN for these lines since there's no known conversion
 factor from raw counts to dps):
   millis,pitch_count,roll_count,ax1,ay1,az1,gx1,gy1,gz1,ax2,ay2,az2,gx2,gy2,gz2[,packet_age_ms,packet_seen]
 
+Also accepts 16 columns: the 13-field format plus imu_sequence, tx_sample_us,
+rx_packet_us; these are published on /payload/imu_transport. The current Mega
+firmware adds encoder_sequence and encoder_sample_us as columns 17--18. The
+encoder clock is unwrapped and anchored to host monotonic time so derivatives
+use acquisition timing rather than jittery USB arrival timing. The clocks are
+unsynchronized; IMU timestamp differences are NOT absolute latency measures.
+
 Publishes the existing dashboard/logger-compatible topics:
   /payload/pose_e
   /payload/pose_e_rel
@@ -38,11 +45,13 @@ import glob
 import os
 import threading
 import time
+from collections import deque
 from typing import Optional, Tuple
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+qos_profile_sensor_data = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
 from rcl_interfaces.msg import SetParametersResult
 from std_msgs.msg import Float64MultiArray, MultiArrayDimension
 from std_srvs.srv import Trigger
@@ -93,6 +102,10 @@ DIAG_FIELDS = (
   'stale',
   'wrap_events',
   'sample_age_ms',
+  'encoder_sequence',
+  'encoder_sample_us',
+  'device_timestamp_active',
+  'dropped_queued_samples',
 )
 
 
@@ -113,7 +126,7 @@ class EncoderSerialNode(Node):
     self.declare_parameter('rel_vel_min_dt_s', 0.003)
     self.declare_parameter('rel_sign_x', 1.0)
     self.declare_parameter('rel_sign_y', 1.0)
-    self.declare_parameter('stale_timeout_s', 0.5)
+    self.declare_parameter('stale_timeout_s', 0.025)
 
     self._configured_port = str(self.get_parameter('serial_port').value)
     # Provisional; _open_serial_with_retry() picks and verifies the real port.
@@ -138,7 +151,7 @@ class EncoderSerialNode(Node):
     self._rel_sign_y = (
       1.0 if float(self.get_parameter('rel_sign_y').value) >= 0.0 else -1.0)
     self._stale_timeout_s = max(
-      0.05, float(self.get_parameter('stale_timeout_s').value))
+      0.005, float(self.get_parameter('stale_timeout_s').value))
 
     self._lock = threading.Lock()
     self._stop = threading.Event()
@@ -151,12 +164,25 @@ class EncoderSerialNode(Node):
     self._pitch_wrapped: Optional[int] = None
     self._roll_wrapped: Optional[int] = None
     self._wrap_events = 0
+    self._transport = [float('nan')] * 3
+    self._encoder_sequence = float('nan')
+    self._encoder_sample_us = float('nan')
+    self._device_timestamp_active = False
+    self._device_prev_sequence: Optional[int] = None
+    self._device_prev_raw_us: Optional[int] = None
+    self._device_unwrapped_us = 0
+    self._device_anchor_us = 0
+    self._device_anchor_mono = 0.0
+    self._device_clock_pll_gain = 0.002
+    self._device_clock_max_correction_s = 50e-6
+    self._serial_pending = b''
     self._gyro_dps = [float('nan')] * 6
     self._packet_age_ms = float('nan')
     self._packet_seen = float('nan')
     self._pitch_zero: Optional[int] = None
     self._roll_zero: Optional[int] = None
     self._last_rx_mono = 0.0
+    self._last_sample_mono = 0.0
     self._serial_lines = 0
     self._parse_errors = 0
     # One-shot: report which serial format the Arduino is actually sending, so
@@ -166,7 +192,13 @@ class EncoderSerialNode(Node):
     self._prev_rel_pos: Optional[Tuple[float, float, float]] = None
     self._prev_rel_vel: Optional[Tuple[float, float, float]] = None
     self._last_raw_rel_vel: Optional[Tuple[float, float, float]] = None
-    self._last_published_serial_lines = -1
+    # The serial reader and ROS publisher both run at approximately 100 Hz.
+    # A single "latest sample" slot loses packets whenever their independent
+    # clocks cross. Keep a short FIFO so the ROS timer can catch up on the next
+    # tick without publishing a stale sample as current data.
+    self._sample_queue = deque(maxlen=max(32, int(2.0 * self._publish_hz)))
+    self._dropped_queued_samples = 0
+    self._publish_tick_count = 0
     self._t0 = time.monotonic()
 
     self.pub = self.create_publisher(
@@ -175,6 +207,8 @@ class EncoderSerialNode(Node):
       Float64MultiArray, '/payload/pose_e_rel', qos_profile_sensor_data)
     self.pub_imu = self.create_publisher(
       Float64MultiArray, '/payload/imu_raw', qos_profile_sensor_data)
+    self.pub_transport = self.create_publisher(
+      Float64MultiArray, '/payload/imu_transport', qos_profile_sensor_data)
     self.pub_diag = self.create_publisher(
       Float64MultiArray, '/payload/encoder/diagnostics', qos_profile_sensor_data)
     self.create_service(
@@ -200,10 +234,10 @@ class EncoderSerialNode(Node):
   def _looks_like_encoder_line(line: str) -> bool:
     """True if a serial line has the encoder CSV shape (millis + counts + ...)."""
     line = line.strip()
-    if not line or line.lower().startswith('time_ms,'):
+    if not line or line.startswith('#') or line.lower().startswith('time_ms,'):
       return False
     parts = line.split(',')
-    if len(parts) not in (3, 11, 13, 15, 17):
+    if len(parts) not in (3, 11, 13, 15, 16, 17, 18):
       return False
     try:
       float(parts[0])
@@ -311,6 +345,18 @@ class EncoderSerialNode(Node):
   def _read_loop(self):
     while not self._stop.is_set():
       try:
+        # Drop excessive backlog rather than assigning old data a fresh timestamp.
+        waiting = self._ser.in_waiting
+        if waiting > 4096:
+          self._ser.reset_input_buffer()
+          self._serial_pending = b''
+          with self._lock:
+            self._last_rx_mono = 0.0
+            self._last_sample_mono = 0.0
+          continue
+        # Process exactly one complete row per pass. readline() returns
+        # immediately while the OS buffer contains rows, so bursts are drained
+        # without silently keeping only the last row in a USB batch.
         raw = self._ser.readline()
       except Exception as exc:
         self.get_logger().warn(f'Serial read failed: {exc}')
@@ -320,15 +366,21 @@ class EncoderSerialNode(Node):
         continue
       try:
         line = raw.decode('ascii', errors='ignore').strip()
-        if not line or line.lower().startswith('time_ms,'):
+        if not line or line.startswith('#') or line.lower().startswith('time_ms,'):
           continue
         parts = line.split(',')
-        if len(parts) not in (3, 11, 13, 15, 17):
-          raise ValueError('expected 3, 11, 13, 15, or 17 comma-separated fields')
+        if len(parts) not in (3, 11, 13, 15, 16, 17, 18):
+          raise ValueError(
+            'expected 3, 11, 13, 15, 16, 17, or 18 comma-separated fields')
+        transport = (
+          [float(v) for v in parts[13:16]]
+          if len(parts) in (16, 18) else [float('nan')] * 3)
+        encoder_sequence = float(parts[16]) if len(parts) == 18 else float('nan')
+        encoder_sample_us = float(parts[17]) if len(parts) == 18 else float('nan')
         arduino_ms = float(parts[0])
         pitch_raw = int(float(parts[1]))
         roll_raw = int(float(parts[2]))
-        if len(parts) in (11, 13):
+        if len(parts) in (11, 13, 16, 18):
           # 13-field format appends pitch_crc_fails,roll_crc_fails, which
           # this node doesn't currently surface downstream.
           gyro_dps = [float(value) for value in parts[3:9]]
@@ -351,6 +403,8 @@ class EncoderSerialNode(Node):
           3: 'encoder only -- firmware sends no IMU fields',
           11: 'encoder + gyro(dps) + radio status',
           13: 'encoder + gyro(dps) + radio status + CRC counters',
+          16: 'encoder + gyro + CRC + sequence/timestamps',
+          18: 'encoder + gyro + CRC + IMU transport + encoder acquisition timestamp',
           15: 'legacy encoder + IMU raw counts (dps discarded: no scale factor)',
           17: 'legacy encoder + IMU raw counts + radio status '
               '(dps discarded: no scale factor)',
@@ -363,19 +417,106 @@ class EncoderSerialNode(Node):
           f'packet_seen={packet_seen}')
         self.get_logger().info(f'First parsed line: {line}')
 
+      rx_mono = time.monotonic()
+      sample_mono = self._map_device_sample_time(
+        encoder_sequence, encoder_sample_us, rx_mono)
+
       with self._lock:
         self._arduino_ms = arduino_ms
         self._pitch_raw, self._roll_raw = self._unwrap_locked(pitch_raw, roll_raw)
         self._pitch_wrapped = pitch_raw
         self._roll_wrapped = roll_raw
+        self._transport = transport
+        self._encoder_sequence = encoder_sequence
+        self._encoder_sample_us = encoder_sample_us
         self._gyro_dps = gyro_dps
         self._packet_age_ms = packet_age_ms
         self._packet_seen = packet_seen
         if self._zero_on_start and self._pitch_zero is None:
           self._pitch_zero = self._pitch_raw
           self._roll_zero = self._roll_raw
-        self._last_rx_mono = time.monotonic()
+        self._last_rx_mono = rx_mono
+        self._last_sample_mono = sample_mono
         self._serial_lines += 1
+        pitch, roll = self._relative_counts_locked()
+        self._sample_queue.append((
+          self._arduino_ms,
+          pitch,
+          roll,
+          list(self._transport),
+          list(self._gyro_dps),
+          self._packet_age_ms,
+          self._packet_seen,
+          sample_mono,
+          rx_mono,
+          self._serial_lines,
+        ))
+
+  def _map_device_sample_time(
+    self, sequence: float, sample_us: float, rx_mono: float
+  ) -> float:
+    """Map the Mega's uint32 micros() acquisition clock to host monotonic.
+
+    The first valid sample anchors the two clocks. Subsequent timestamps use
+    only the Mega's elapsed microseconds, removing variable USB/serial arrival
+    delay from sample spacing. uint32 wrap is handled explicitly. A firmware
+    restart or implausible clock mismatch starts a new anchor.
+    """
+    if not (math.isfinite(sequence) and math.isfinite(sample_us)):
+      self._device_timestamp_active = False
+      return rx_mono
+
+    seq = int(sequence) & 0xFFFFFFFF
+    raw_us = int(sample_us) & 0xFFFFFFFF
+    reset = self._device_prev_raw_us is None
+    if self._device_prev_sequence is not None:
+      seq_step = (seq - self._device_prev_sequence) & 0xFFFFFFFF
+      if seq_step > 0x7FFFFFFF:
+        reset = True
+
+    if not reset:
+      step_us = (raw_us - self._device_prev_raw_us) & 0xFFFFFFFF
+      if step_us > 0x7FFFFFFF:
+        reset = True
+
+    if reset:
+      self._device_unwrapped_us = raw_us
+      self._device_anchor_us = raw_us
+      self._device_anchor_mono = rx_mono
+    else:
+      self._device_unwrapped_us += step_us
+
+    mapped = (
+      self._device_anchor_mono
+      + 1e-6 * (self._device_unwrapped_us - self._device_anchor_us))
+    # A reset not caught by sequence metadata, or extreme clock disagreement,
+    # must not create a non-monotonic/multi-second timestamp error.
+    if abs(mapped - rx_mono) > 2.0:
+      self._device_unwrapped_us = raw_us
+      self._device_anchor_us = raw_us
+      self._device_anchor_mono = rx_mono
+      mapped = rx_mono
+    elif not reset:
+      # Discipline the Mega clock rate slowly toward the Jetson monotonic
+      # clock. A fixed 1:1 mapping turns normal oscillator error into a queue
+      # delay that grows forever. The low gain rejects millisecond USB arrival
+      # jitter while correcting only a few microseconds per sample of drift.
+      phase_error_s = rx_mono - mapped
+      if abs(phase_error_s) <= 0.1:
+        correction_s = max(
+          -self._device_clock_max_correction_s,
+          min(
+            self._device_clock_max_correction_s,
+            self._device_clock_pll_gain * phase_error_s,
+          ),
+        )
+        self._device_anchor_mono += correction_s
+        mapped += correction_s
+
+    self._device_prev_sequence = seq
+    self._device_prev_raw_us = raw_us
+    self._device_timestamp_active = True
+    return mapped
 
   def _unwrap_locked(self, pitch_wrapped: int, roll_wrapped: int) -> Tuple[int, int]:
     """Accumulate wrapped absolute counts into continuous counts.
@@ -519,6 +660,7 @@ class EncoderSerialNode(Node):
       arduino_ms = self._arduino_ms
       pitch_raw = self._pitch_raw
       roll_raw = self._roll_raw
+      transport = list(self._transport)
       gyro_dps = list(self._gyro_dps)
       packet_age_ms = self._packet_age_ms
       packet_seen = self._packet_seen
@@ -526,12 +668,30 @@ class EncoderSerialNode(Node):
       serial_lines = self._serial_lines
       parse_errors = self._parse_errors
       wrap_events = self._wrap_events
+      encoder_sequence = self._encoder_sequence
+      encoder_sample_us = self._encoder_sample_us
+      device_timestamp_active = self._device_timestamp_active
       stale = self._last_rx_mono <= 0.0 or now - self._last_rx_mono > self._stale_timeout_s
-      sample_mono = self._last_rx_mono
-      new_sample = serial_lines != self._last_published_serial_lines
-      if new_sample:
-        self._last_published_serial_lines = serial_lines
+      latest_rx_mono = self._last_rx_mono
+      sample_mono = self._last_sample_mono
+      if self._sample_queue:
+        # Control/ID needs the freshest observation, not an eventually complete
+        # replay of old samples. If the ROS timer falls behind the Mega,
+        # discard superseded rows and publish the newest one immediately.
+        queued_sample = self._sample_queue[-1]
+        self._dropped_queued_samples += len(self._sample_queue) - 1
+        self._sample_queue.clear()
+      else:
+        queued_sample = None
+      dropped_queued_samples = self._dropped_queued_samples
+      self._publish_tick_count += 1
+      publish_auxiliary = self._publish_tick_count % 4 == 1
 
+    if math.isfinite(packet_age_ms):
+      packet_age_ms += 1000.0 * max(0.0, now - latest_rx_mono)
+      if packet_age_ms > 20.0:
+        gyro_dps = [float('nan')] * 6
+        packet_seen = 0.0
     if stale:
       # Never republish a frozen IMU sample as if it were live — downstream
       # loggers key off message arrival, not on serial health, so a dead link
@@ -540,20 +700,42 @@ class EncoderSerialNode(Node):
       packet_age_ms = float('nan')
       packet_seen = float('nan')
 
-    # The counts belong to the most recently received serial packet.  Stamp
-    # them at serial receipt, rather than at this independent publication
-    # timer, so downstream phase prediction does not interpret an old sample
-    # as a current one.  At 500 kbaud the remaining wire-time bias is a few
-    # milliseconds, versus the observed 10--25 ms timer/queue error.
+    # Diagnostics describe the most recently received serial packet.
     t = sample_mono - self._t0
     sample_age_ms = 1000.0 * max(0.0, now - sample_mono)
     pitch_deg = self._counts_to_degrees(pitch)
     roll_deg = self._counts_to_degrees(roll)
 
-    # Do not make a disconnected serial encoder look healthy by republishing
-    # its last position with a fresh ROS receive time.  Downstream motion nodes
-    # use pose-message freshness as a safety gate, so frozen samples must stop.
-    if not stale and new_sample:
+    # Publish one queued serial observation per timer tick. New firmware rows
+    # use the Mega acquisition time; legacy rows fall back to serial receipt.
+    # Link freshness always uses receipt time. This preserves every healthy
+    # sample stream without making a disconnected encoder look live.
+    if queued_sample is not None:
+      (
+        queued_arduino_ms,
+        queued_pitch,
+        queued_roll,
+        queued_transport,
+        queued_gyro_dps,
+        queued_packet_age_ms,
+        queued_packet_seen,
+        queued_sample_mono,
+        queued_rx_mono,
+        _queued_serial_line,
+      ) = queued_sample
+      queued_age_s = max(0.0, now - queued_sample_mono)
+      queued_rx_age_s = max(0.0, now - queued_rx_mono)
+      queued_stale = queued_rx_age_s > self._stale_timeout_s
+      if math.isfinite(queued_packet_age_ms):
+        queued_packet_age_ms += 1000.0 * queued_rx_age_s
+        if queued_packet_age_ms > 20.0:
+          queued_gyro_dps = [float('nan')] * 6
+          queued_packet_seen = 0.0
+      queued_t = queued_sample_mono - self._t0
+      queued_pitch_deg = self._counts_to_degrees(queued_pitch)
+      queued_roll_deg = self._counts_to_degrees(queued_roll)
+
+    if queued_sample is not None and not queued_stale:
       msg = Float64MultiArray()
       dim = MultiArrayDimension()
       dim.label = ','.join(POSE_E_FIELDS)
@@ -561,38 +743,56 @@ class EncoderSerialNode(Node):
       dim.stride = len(POSE_E_FIELDS)
       msg.layout.dim.append(dim)
       msg.data = [
-        float(t), pitch_deg, roll_deg, float(pitch), float(roll),
+        float(queued_t), queued_pitch_deg, queued_roll_deg,
+        float(queued_pitch), float(queued_roll),
       ]
       self.pub.publish(msg)
       self.pub_rel.publish(
-        self._build_rel_msg(t, pitch_deg, roll_deg, sample_age_ms))
-      self.pub_imu.publish(
-        self._build_imu_msg(
-          t, arduino_ms, gyro_dps, packet_age_ms, packet_seen))
+        self._build_rel_msg(
+          queued_t, queued_pitch_deg, queued_roll_deg,
+          1000.0 * queued_age_s))
+      if publish_auxiliary:
+        transport_msg = Float64MultiArray()
+        transport_dim = MultiArrayDimension()
+        transport_dim.label = 'arduino_ms,sequence,tx_sample_us,rx_packet_us'
+        transport_dim.size = 4
+        transport_dim.stride = 4
+        transport_msg.layout.dim.append(transport_dim)
+        transport_msg.data = [float(queued_arduino_ms), *queued_transport]
+        self.pub_transport.publish(transport_msg)
+        self.pub_imu.publish(
+          self._build_imu_msg(
+            queued_t, queued_arduino_ms, queued_gyro_dps,
+            queued_packet_age_ms, queued_packet_seen))
 
-    diag = Float64MultiArray()
-    dim = MultiArrayDimension()
-    dim.label = ','.join(DIAG_FIELDS)
-    dim.size = len(DIAG_FIELDS)
-    dim.stride = len(DIAG_FIELDS)
-    diag.layout.dim.append(dim)
-    diag.data = [
-      float(t),
-      float(arduino_ms),
-      float(pitch_raw),
-      float(roll_raw),
-      float(pitch),
-      float(roll),
-      *[float(value) for value in gyro_dps],
-      float(packet_age_ms),
-      float(packet_seen),
-      float(serial_lines),
-      float(parse_errors),
-      1.0 if stale else 0.0,
-      float(wrap_events),
-      float(sample_age_ms),
-    ]
-    self.pub_diag.publish(diag)
+    if publish_auxiliary:
+      diag = Float64MultiArray()
+      dim = MultiArrayDimension()
+      dim.label = ','.join(DIAG_FIELDS)
+      dim.size = len(DIAG_FIELDS)
+      dim.stride = len(DIAG_FIELDS)
+      diag.layout.dim.append(dim)
+      diag.data = [
+        float(t),
+        float(arduino_ms),
+        float(pitch_raw),
+        float(roll_raw),
+        float(pitch),
+        float(roll),
+        *[float(value) for value in gyro_dps],
+        float(packet_age_ms),
+        float(packet_seen),
+        float(serial_lines),
+        float(parse_errors),
+        1.0 if stale else 0.0,
+        float(wrap_events),
+        float(sample_age_ms),
+        float(encoder_sequence),
+        float(encoder_sample_us),
+        1.0 if device_timestamp_active else 0.0,
+        float(dropped_queued_samples),
+      ]
+      self.pub_diag.publish(diag)
 
   def _on_reset_origin(self, _request, response):
     with self._lock:
@@ -601,6 +801,8 @@ class EncoderSerialNode(Node):
       self._prev_rel_t = None
       self._prev_rel_pos = None
       self._prev_rel_vel = None
+      self._last_raw_rel_vel = None
+      self._sample_queue.clear()
       self._t0 = time.monotonic()
     response.success = True
     response.message = 'Serial encoder origin reset'

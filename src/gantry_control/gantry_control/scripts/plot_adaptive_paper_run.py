@@ -127,6 +127,34 @@ def shade_phases(axis, data: pd.DataFrame) -> None:
     if 'phase' not in data or 'run_time_sec' not in data:
         return
     run_time = finite_series(data, 'run_time_sec')
+    # Paper-t0 nonrobust runs capture the initial condition at the first peak,
+    # identify during a fixed hold, then arm a timed profile. Legacy phase
+    # names still include wait_peak/arm_profile, but no second peak is gated.
+    if last_finite(data, 'nonzero_ic_initial_delay_tau_s') is not None:
+        phase = data['phase'].astype(str)
+        fixed_model_method = not bool((phase == 'id_hold').any())
+        groups = (
+            ('excitation', ('excite', 'wait_id_peak'), '#dbeafe'),
+            (
+                'known-model phase wait'
+                if fixed_model_method else 'ID phase',
+                ('id_hold', 'wait_peak', 'arm_profile', 'armed_profile'),
+                '#fef3c7',
+            ),
+            ('input shaping', ('maneuver',), '#dcfce7'),
+            ('residual', ('residual',), '#f3e8ff'),
+        )
+        for label, names, color in groups:
+            values = run_time[phase.isin(names)].dropna()
+            if values.empty:
+                continue
+            start, end = float(values.min()), float(values.max())
+            axis.axvspan(start, end, color=color, alpha=0.45, linewidth=0)
+            axis.text(
+                0.5 * (start + end), 0.985, label,
+                transform=axis.get_xaxis_transform(), ha='center', va='top',
+                fontsize=8)
+        return
     ranges: list[tuple[str, float, float]] = []
     for phase, color in PHASE_COLORS.items():
         mask = data['phase'].astype(str) == phase
@@ -232,6 +260,28 @@ def make_summary(data: pd.DataFrame, csv_path: Path) -> dict:
             data, 'nonzero_ic_two_impulse_worst_residual_fraction'),
         'robust_optimizer_iterations': last_finite(
             data, 'nonzero_ic_robust_optimizer_iterations'),
+        'nonzero_ic_five_switch_enabled': bool(
+            last_finite(
+                data, 'nonzero_ic_five_switch_enabled') or False),
+        'nonzero_ic_five_switch_impulse_times_s': last_text(
+            data, 'nonzero_ic_five_switch_impulse_times_s'),
+        'nonzero_ic_five_switch_amplitudes': last_text(
+            data, 'nonzero_ic_five_switch_amplitudes'),
+        'nonzero_ic_five_switch_minimum_gain': last_finite(
+            data, 'nonzero_ic_five_switch_minimum_gain'),
+        'nonzero_ic_five_switch_maximum_gain': last_finite(
+            data, 'nonzero_ic_five_switch_maximum_gain'),
+        'nonzero_ic_five_switch_derivative_condition_error': last_finite(
+            data, 'nonzero_ic_five_switch_derivative_condition_error'),
+        'nonzero_ic_three_segment_reversal_enabled': bool(
+            last_finite(
+                data, 'nonzero_ic_three_segment_reversal_enabled') or False),
+        'nonzero_ic_three_segment_duration_s': last_finite(
+            data, 'nonzero_ic_three_segment_duration_s'),
+        'nonzero_ic_three_segment_velocities_mm_s': last_text(
+            data, 'nonzero_ic_three_segment_velocities_mm_s'),
+        'nonzero_ic_three_segment_positions_mm': last_text(
+            data, 'nonzero_ic_three_segment_positions_mm'),
         'actuation_lead_ms': last_finite(
             data, 'timed_profile_actuation_lead_ms'),
         'payload_calibrated_clock_offset_s': last_finite(
@@ -243,6 +293,18 @@ def make_summary(data: pd.DataFrame, csv_path: Path) -> dict:
         'timed_profile_arm_payload_queue_delay_ms': last_finite(
             data, 'timed_profile_arm_payload_queue_delay_ms'),
         'fit_nrmse': last_finite(data, 'nonzero_ic_fit_nrmse'),
+        'id_start_peak_confirmation_delay_ms': last_finite(
+            data, 'nonzero_ic_id_start_peak_confirmation_delay_ms'),
+        'id_start_measured_swing_mm': last_finite(
+            data, 'nonzero_ic_id_start_measured_swing_mm'),
+        'id_start_measured_payload_velocity_mm_s': last_finite(
+            data, 'nonzero_ic_id_start_measured_payload_velocity_mm_s'),
+        'id_start_fit_swing_mm': last_finite(
+            data, 'nonzero_ic_id_start_fit_swing_mm'),
+        'id_start_fit_velocity_mm_s': last_finite(
+            data, 'nonzero_ic_id_start_fit_velocity_mm_s'),
+        'initial_delay_tau_s': last_finite(
+            data, 'nonzero_ic_initial_delay_tau_s'),
         'initial_swing_mm': last_finite(data, 'nonzero_ic_initial_swing_mm'),
         'initial_payload_velocity_mm_s': last_finite(
             data, 'nonzero_ic_initial_payload_velocity_mm_s'),

@@ -20,19 +20,24 @@ The "robust" profile is a model-based ZVD baseline. The "zv" profile is the
 corresponding non-robust two-impulse ZV baseline. Both compute T and weights
 from a configured rope length and do not use online ID.
 
-The "nonzero-ic" profile observes a stationary-trolley free swing for ``tau``
-seconds, fits its frequency and instantaneous state, then uses the undamped
-closed-form two-impulse solution to cancel that measured initial state at the
-end of the move.  It holds zero until the fitted state permits a forward-only
-command.
+The "nonzero-ic" profile captures the initial state at a confirmed
+encoder-position swing peak, observes a stationary-trolley free swing for
+``tau`` seconds to identify frequency, then uses the undamped closed-form
+two-impulse solution. It holds zero until a forward-only schedule is available.
 
 With ``--excite`` the "nonzero-ic" profile is preceded by a closed-loop
 swing-up stage (``nonzero_ic_exciter.NonzeroIcExciter``).  A resonant,
 amplitude-regulating trolley drive pumps the payload up to
 ``--excite-target-angle-deg`` of axis swing (encoder angle), converging without
 overshoot and handing off at a swing extremum.  The ``tau`` free-swing
-identification window and the rest of the profile then run unchanged, timed
-from swing-up completion.
+identification window begins at the next confirmed positive position
+peak while the trolley is stationary.
+
+The ``coupling-id`` profile atomically loads a controller-timed velocity
+doublet.  It commands ``+v`` for ``target_distance / abs(v)``, then ``-v`` for
+the same duration, and finally zero.  The trolley therefore returns to its
+anchor while the two acceleration pairs provide a repeatable forced-response
+record without relying on Python/ROS timer timing at the switches.
 """
 
 from __future__ import annotations
@@ -66,11 +71,16 @@ from nonzero_ic_exciter import BoundedCycleExciter, BoundedExciteConfig
 from nonzero_ic_shaper import (
     ActuationDelayModel,
     FreeSwingFrequencyEstimate,
+    NonzeroIcFiveSwitchShaper,
+    NonzeroIcThreeSegmentReversal,
     RobustNonzeroIcShaper,
     correct_finite_amplitude_frequency,
     delay_compensated_profile_events,
     estimate_free_swing_frequency,
+    fit_free_swing_at_fixed_frequency,
     solve_nonzero_ic_shaper,
+    solve_nonzero_ic_five_switch,
+    solve_nonzero_ic_three_segment_reversal,
     solve_robust_nonzero_ic_shaper,
 )
 
@@ -115,6 +125,27 @@ class TimedPayloadObservation:
         return 1000.0 * (self.sample_time_s - self.target_time_s)
 
 
+def fixed_model_delay_s(args) -> float:
+    """Return t0-to-activation delay for the selected exact NZIC method."""
+    if getattr(args, 'nonzero_ic_three_segment_reversal', False):
+        omega_n = float(args.nonzero_ic_omega_rad_s)
+        return math.inf if omega_n <= 0.0 else 2.0 * math.pi / omega_n
+    if getattr(args, 'nonzero_ic_five_switch', False):
+        return float(args.nonzero_ic_five_switch_delay_s)
+    return float(args.nonzero_ic_two_switch_delay_s)
+
+
+def is_fixed_model_nzic(args) -> bool:
+    return (
+        bool(
+            getattr(args, 'nonzero_ic_five_switch', False)
+            or getattr(args, 'nonzero_ic_two_switch_professor', False)
+            or getattr(args, 'nonzero_ic_three_segment_reversal', False)
+        )
+        and not args.nonzero_ic_adaptive_frequency
+    )
+
+
 def closer_timed_payload_observation(
     current: TimedPayloadObservation | None,
     *,
@@ -137,6 +168,81 @@ def closer_timed_payload_observation(
 
 class NonzeroIcNotReady(ValueError):
     """The live initial state has no forward-only two-impulse solution yet."""
+
+
+@dataclass(frozen=True)
+class PositionPeakSample:
+    time_s: float
+    swing_mm: float
+    angle_deg: float | None
+    cart_velocity_mm_s: float
+
+
+@dataclass(frozen=True)
+class ConfirmedPositionPeak:
+    time_s: float
+    swing_mm: float
+    angle_deg: float | None
+    cart_velocity_mm_s: float
+
+
+def confirmed_positive_position_peak(
+    samples: list[PositionPeakSample],
+    direction: float,
+    min_amplitude_mm: float,
+    *,
+    plateau_mm: float = 0.3,
+    confirm_drop_mm: float = 1.0,
+    min_falling_samples: int = 3,
+) -> ConfirmedPositionPeak | None:
+    """Backdate t0 to a confirmed positive position maximum.
+
+    Wait for a negative-to-positive lobe and several falling samples; this
+    avoids the group delay of the filtered encoder-velocity zero crossing.
+    Near-equal top samples are treated as a quantized plateau, whose midpoint
+    is a less biased peak timestamp than its first or last sample.
+    """
+    if len(samples) < min_falling_samples + 5:
+        return None
+    signed = [direction * sample.swing_mm for sample in samples]
+    negative_indices = [i for i, value in enumerate(signed) if value <= 0.0]
+    if not negative_indices or signed[-1] <= 0.0:
+        return None
+    first_positive = negative_indices[-1] + 1
+    lobe = samples[first_positive:]
+    values = signed[first_positive:]
+    if len(lobe) < min_falling_samples + 4:
+        return None
+    maximum = max(values)
+    if maximum < min_amplitude_mm:
+        return None
+    top_indices = [
+        i for i, value in enumerate(values)
+        if maximum - value <= plateau_mm
+    ]
+    last_top = top_indices[-1]
+    if len(lobe) - last_top - 1 < min_falling_samples:
+        return None
+    if maximum - values[-1] < confirm_drop_mm:
+        return None
+    tail = values[-(min_falling_samples + 1):]
+    if any(right > left + plateau_mm for left, right in zip(tail, tail[1:])):
+        return None
+    top_samples = [lobe[i] for i in top_indices]
+    top_angles = [
+        sample.angle_deg for sample in top_samples
+        if sample.angle_deg is not None and math.isfinite(sample.angle_deg)
+    ]
+    return ConfirmedPositionPeak(
+        time_s=0.5 * (top_samples[0].time_s + top_samples[-1].time_s),
+        swing_mm=direction * maximum,
+        angle_deg=(
+            sum(top_angles) / len(top_angles) if top_angles else None),
+        cart_velocity_mm_s=(
+            sum(sample.cart_velocity_mm_s for sample in top_samples)
+            / len(top_samples)
+        ),
+    )
 
 
 def scaled_nonzero_ic_frequency(
@@ -164,6 +270,26 @@ def actuator_compensated_profile_start(
 ) -> float:
     """Issue the controller profile ahead of the fitted physical swing peak."""
     return float(fitted_peak_wall) - 1.0e-3 * float(actuation_lead_ms)
+
+
+def coupling_id_doublet_events(
+    direction: float,
+    speed_mm_s: float,
+    pulse_duration_s: float,
+) -> tuple[tuple[float, float], ...]:
+    """Return the three knots for a zero-net-travel velocity doublet."""
+    direction = 1.0 if float(direction) >= 0.0 else -1.0
+    speed_mm_s = abs(float(speed_mm_s))
+    pulse_duration_s = float(pulse_duration_s)
+    if not math.isfinite(speed_mm_s) or speed_mm_s <= 0.0:
+        raise ValueError('coupling-ID speed must be finite and positive')
+    if not math.isfinite(pulse_duration_s) or pulse_duration_s <= 0.0:
+        raise ValueError('coupling-ID pulse duration must be finite and positive')
+    return (
+        (0.0, direction * speed_mm_s),
+        (pulse_duration_s, -direction * speed_mm_s),
+        (2.0 * pulse_duration_s, 0.0),
+    )
 
 
 def update_payload_clock_calibration(
@@ -204,6 +330,33 @@ def update_payload_clock_calibration(
             float(calibrated_offset_s), observed_offset_s)
     queue_delay_s = max(0.0, observed_offset_s - calibrated_offset_s)
     return float(calibrated_offset_s), float(queue_delay_s), clock_reset
+
+
+def effective_payload_sample_age_ms(
+    queue_delay_ms: float | None,
+    encoder_sample_age_ms: float | None,
+) -> float | None:
+    """Return one conservative age estimate without double counting.
+
+    ``queue_delay_ms`` is inferred from the encoder acquisition timestamp at
+    the player callback. It therefore already contains the variable part of
+    the acquisition-to-publish age reported as ``encoder_sample_age_ms``.
+    Adding the two values counts much of the same transport interval twice.
+    Taking their maximum remains conservative while treating them as the two
+    observations of sample age that they are.
+
+    The calibrated callback delay is required because controller-timed
+    execution also needs the payload-clock mapping established by that path.
+    """
+    if queue_delay_ms is None or not math.isfinite(float(queue_delay_ms)):
+        return None
+    ages = [max(0.0, float(queue_delay_ms))]
+    if (
+        encoder_sample_age_ms is not None
+        and math.isfinite(float(encoder_sample_age_ms))
+    ):
+        ages.append(max(0.0, float(encoder_sample_age_ms)))
+    return max(ages)
 
 
 def payload_time_at_wall(
@@ -309,6 +462,16 @@ class AdaptivePaperTdfPlayer(Node):
         self.latest_gantry_state_age_ms: float | None = None
         self.nonzero_ic_initial_swing_mm: float | None = None
         self.nonzero_ic_initial_payload_velocity_mm_s: float | None = None
+        self.nonzero_ic_id_start_wall: float | None = None
+        self.nonzero_ic_id_start_payload_time: float | None = None
+        self.nonzero_ic_id_start_measured_swing_mm: float | None = None
+        self.nonzero_ic_id_start_measured_payload_velocity_mm_s: float | None = None
+        self.nonzero_ic_id_start_fit_swing_mm: float | None = None
+        self.nonzero_ic_id_start_fit_velocity_mm_s: float | None = None
+        self.nonzero_ic_id_start_peak_confirmation_delay_ms: float | None = None
+        self.nonzero_ic_direct_state_wait_start_wall: float | None = None
+        self.nonzero_ic_pre_id_peak_samples: list[PositionPeakSample] = []
+        self.nonzero_ic_initial_delay_s: float | None = None
         self.nonzero_ic_predicted_peak_swing_mm: float | None = None
         self.nonzero_ic_predicted_peak_payload_velocity_mm_s: float | None = None
         self.nonzero_ic_predicted_command_start_swing_mm: float | None = None
@@ -319,6 +482,12 @@ class AdaptivePaperTdfPlayer(Node):
         self.nonzero_ic_frequency_correction_factor: float | None = None
         self.nonzero_ic_used_omega_rad_s: float | None = None
         self.nonzero_ic_robust_solution: RobustNonzeroIcShaper | None = None
+        self.nonzero_ic_five_switch_solution: (
+            NonzeroIcFiveSwitchShaper | None
+        ) = None
+        self.nonzero_ic_three_segment_solution: (
+            NonzeroIcThreeSegmentReversal | None
+        ) = None
         self.nonzero_ic_profile_events: tuple[tuple[float, float], ...] | None = None
         self.nonzero_ic_swing_samples: list[tuple[float, float]] = []
         self.nonzero_ic_angle_samples: list[tuple[float, float]] = []
@@ -345,10 +514,12 @@ class AdaptivePaperTdfPlayer(Node):
         self.nonzero_ic_measured_peak: TimedPayloadObservation | None = None
         self.timed_profile_request_wall: float | None = None
         self.controller_timed_profile_active = False
+        self.coupling_id_peak_excursion_mm = 0.0
 
         # Closed-loop swing-up (``--excite``) state.  ``phase`` tracks the
-        # nonzero-IC state machine: wait_telemetry -> excite -> id_hold ->
-        # wait_peak -> arm_profile -> armed_profile -> maneuver -> residual.
+        # nonzero-IC state machine: wait_telemetry -> excite -> wait_id_peak ->
+        # id_hold -> id_hold -> wait_peak -> arm_profile -> armed_profile ->
+        # maneuver -> residual.
         # Profiles without ``--excite`` and non-nonzero-ic profiles skip the
         # excitation/ID phases as appropriate.
         self.phase = 'wait_telemetry'
@@ -474,12 +645,12 @@ class AdaptivePaperTdfPlayer(Node):
         self.get_logger().info('adaptive_paper_tdf_player started')
         initial_command = (
             'deferred until MOTION_START'
-            if args.profile == 'nonzero-ic'
+            if args.profile in ('nonzero-ic', 'coupling-id')
             else f'{self.initial_velocity_mm_s:.1f} mm/s'
         )
         amplitude_summary = (
             'A0/A1=deferred'
-            if args.profile == 'nonzero-ic'
+            if args.profile in ('nonzero-ic', 'coupling-id')
             else f'A0={args.a0:.3f}'
         )
         self.get_logger().info(
@@ -580,22 +751,83 @@ class AdaptivePaperTdfPlayer(Node):
                 )
                 else 'live payload/cart measurements (with any supplied overrides)'
             )
-            self.get_logger().info(
-                f'Nonzero-IC {"robust specified-insensitivity" if args.nonzero_ic_robust else "two-impulse"} '
-                f'profile: {frequency_source}; '
-                f'initial state source={state_source}. Schedule is solved and '
-                'terminal-verified immediately before the first command. TRAJ '
-                f'activation waits tau={args.tau:.1f}s after '
-                'telemetry is ready, then holds zero until both gains are '
-                'forward-only.'
+            method_name = (
+                'exact three-segment reversal'
+                if args.nonzero_ic_three_segment_reversal else
+                'exact fixed-phase five-switch'
+                if args.nonzero_ic_five_switch else
+                'exact professor two-switch'
+                if args.nonzero_ic_two_switch_professor else
+                'robust specified-insensitivity'
+                if args.nonzero_ic_robust else
+                'two-impulse'
+            )
+            fixed_five_switch = is_fixed_model_nzic(args)
+            fixed_method_delay_s = (
+                fixed_model_delay_s(args)
+            )
+            timing_description = (
+                'No system identification or peak-state propagation is run. '
+                'After excitation, the trolley holds zero until the live '
+                'direction-normalized payload state enters the requested '
+                f'command-start window x={args.nonzero_ic_direct_target_swing_mm:.1f}'
+                f'+/-{args.nonzero_ic_direct_swing_tolerance_mm:.1f}mm, '
+                f'v={args.nonzero_ic_direct_target_velocity_mm_s:.1f}'
+                f'+/-{args.nonzero_ic_direct_velocity_tolerance_mm_s:.1f}mm/s; '
+                'the closed form is then solved from that measured state. '
                 + (
-                    ' Start is phase-locked to the positive swing peak in the '
-                    'direction of travel with '
-                    f'|payload_v| <= '
-                    f'{args.nonzero_ic_peak_velocity_tolerance_mm_s:.1f}mm/s.'
+                    'After the gate passes, the requested target state is '
+                    'used exactly by the solver. '
+                    if args.nonzero_ic_direct_use_target_state else ''
+                )
+                + (
+                    'The complete staircase is loaded atomically for a short '
+                    'controller-owned future start.'
+                    if args.controller_timed_profile else
+                    'The first streamed command is issued immediately.'
+                )
+                if args.nonzero_ic_direct_state_start else
+                'The positive peak defines t0 and x0/v0; no system '
+                'identification is run. The captured state is propagated '
+                f'{fixed_method_delay_s:.6f}s using the known '
+                'frequency before the exact closed-form schedule starts.'
+                if fixed_five_switch else
+                'For the nonrobust paper method, the positive peak defines '
+                f't0 and x0/v0; the fixed {args.tau:.1f}s ID window follows, '
+                'and the complete t0-to-activation delay is included in the '
+                'closed-form solver. The maneuver does not wait for a second '
+                'peak.'
+            )
+            self.get_logger().info(
+                f'Nonzero-IC {method_name} profile: {frequency_source}; '
+                f'initial state source={state_source}. {timing_description} '
+                'The schedule is terminal-verified. '
+                + (
+                    'The custom schedule permits a bounded velocity reversal.'
+                    if args.nonzero_ic_three_segment_reversal else
+                    'The schedule must have forward-only gains.'
+                )
+                + (
+                    (
+                        ' The live-state peak gate uses '
+                        f'|payload_v| <= '
+                        f'{args.nonzero_ic_peak_velocity_tolerance_mm_s:.1f}mm/s.'
+                        if args.nonzero_ic_robust or not args.excite
+                        else ' ID-start t0 is backdated to a confirmed positive '
+                             'encoder-position maximum with the trolley stationary.'
+                    )
                     if args.nonzero_ic_start_at_peak
                     else ''
                 ))
+            if args.nonzero_ic_direct_state_start:
+                projection_omega = (
+                    args.excite_omega_rad_s
+                    if args.excite_omega_rad_s > 0.0
+                    else args.nonzero_ic_omega_rad_s)
+                self.get_logger().info(
+                    'Direct-state timing: short-horizon state projection uses '
+                    f'omega={projection_omega:.6f}rad/s; shaper design remains '
+                    f'at omega={args.nonzero_ic_omega_rad_s:.6f}rad/s.')
             if args.nonzero_ic_robust:
                 self.get_logger().info(
                     'Robust nonzero-IC optimization enabled: exact nominal '
@@ -604,18 +836,24 @@ class AdaptivePaperTdfPlayer(Node):
                     f'+/-{100.0 * args.nonzero_ic_robust_band_fraction:.1f}% '
                     'frequency uncertainty.')
             if args.controller_timed_profile:
-                self.get_logger().info(
-                    'Switch timing: controller-owned atomic profile; next '
-                    'travel-direction peak is predicted with at least '
-                    f'{args.timed_profile_lead_s:.3f}s service lead; commands '
-                    f'are advanced {args.timed_profile_actuation_lead_ms:.1f}ms '
-                    'relative to the fitted physical peak using the '
-                    'equivalent-pure-delay actuator model. Predicted and '
-                    'nearest measured command/peak states are logged '
-                    'separately. Payload-clock mapping uses the minimum '
-                    'observed publisher-to-callback offset and arming waits '
-                    'for queue delay <= '
-                    f'{args.nonzero_ic_max_payload_queue_delay_ms:.1f}ms.')
+                if fixed_five_switch:
+                    self.get_logger().info(
+                        'Switch timing: controller-owned atomic profile at '
+                        'the prescribed known-model phase; no fitted peak and '
+                        'no empirical per-switch delay compensation.')
+                else:
+                    self.get_logger().info(
+                        'Switch timing: controller-owned atomic profile; next '
+                        'travel-direction peak is predicted with at least '
+                        f'{args.timed_profile_lead_s:.3f}s service lead; '
+                        'commands are advanced '
+                        f'{args.timed_profile_actuation_lead_ms:.1f}ms relative '
+                        'to the fitted physical peak using the equivalent-pure-'
+                        'delay actuator model. Predicted and nearest measured '
+                        'command/peak states are logged separately. Payload-'
+                        'clock mapping uses the minimum observed publisher-to-'
+                        'callback offset and arming waits for queue delay <= '
+                        f'{args.nonzero_ic_max_payload_queue_delay_ms:.1f}ms.')
             if not math.isclose(
                 args.nonzero_ic_shaper_frequency_scale,
                 1.0,
@@ -649,14 +887,32 @@ class AdaptivePaperTdfPlayer(Node):
                     f'{args.timed_profile_delay_slope_ms_per_m_s:.3f}ms per m/s. '
                     'Whole-profile alignment is unchanged.')
             if args.excite and self.exciter is not None:
+                fixed_five_switch = is_fixed_model_nzic(args)
+                next_stage = (
+                    'The measured command-start state gate follows; no ID '
+                    'window or nominal-frequency propagation is used.'
+                    if args.nonzero_ic_direct_state_start else
+                    'The known-model phase delay starts from the captured '
+                    'positive peak; no ID window is used.'
+                    if fixed_five_switch else
+                    f'The tau={args.tau:.1f}s free-swing ID window starts '
+                    'when swing-up converges.'
+                )
                 self.get_logger().info(
                     'Excite stage enabled: closed-loop swing-up to '
                     f'{args.excite_target_angle_deg:.1f}deg axis swing '
                     f'(omega_n={self.exciter.cfg.omega_rad_s:.4f}rad/s, '
                     f'speed={args.excite_speed_mm_s:.0f}mm/s, '
-                    f'tol={args.excite_angle_tolerance_deg:.1f}deg). The '
-                    f'tau={args.tau:.1f}s free-swing ID window starts when '
-                    'swing-up converges.')
+                    f'tol={args.excite_angle_tolerance_deg:.1f}deg). '
+                    + next_stage)
+        elif args.profile == 'coupling-id':
+            self.get_logger().info(
+                'Controller-timed coupling-ID doublet: '
+                f'{self.direction * self.vmax_abs_mm_s:+.1f}mm/s for '
+                f'{self.tf:.3f}s, then '
+                f'{-self.direction * self.vmax_abs_mm_s:+.1f}mm/s for '
+                f'{self.tf:.3f}s, then zero. Requested peak excursion='
+                f'{args.target_distance_mm:.1f}mm; net travel is zero.')
         else:
             self.get_logger().info(
                 'Pulse baseline: '
@@ -743,6 +999,16 @@ class AdaptivePaperTdfPlayer(Node):
             'nonzero_ic_robust_worst_residual_fraction',
             'nonzero_ic_two_impulse_worst_residual_fraction',
             'nonzero_ic_robust_optimizer_iterations',
+            'nonzero_ic_five_switch_enabled',
+            'nonzero_ic_five_switch_impulse_times_s',
+            'nonzero_ic_five_switch_amplitudes',
+            'nonzero_ic_five_switch_minimum_gain',
+            'nonzero_ic_five_switch_maximum_gain',
+            'nonzero_ic_five_switch_derivative_condition_error',
+            'nonzero_ic_three_segment_reversal_enabled',
+            'nonzero_ic_three_segment_duration_s',
+            'nonzero_ic_three_segment_velocities_mm_s',
+            'nonzero_ic_three_segment_positions_mm',
             'timed_profile_actuation_lead_ms',
             'timed_profile_delay_advances_ms',
             'timed_profile_fitted_peak_wall_s',
@@ -773,6 +1039,14 @@ class AdaptivePaperTdfPlayer(Node):
             'schedule_T_sec',
             'nonzero_ic_initial_swing_mm',
             'nonzero_ic_initial_payload_velocity_mm_s',
+            'nonzero_ic_id_start_wall_s',
+            'nonzero_ic_id_start_payload_time_s',
+            'nonzero_ic_id_start_measured_swing_mm',
+            'nonzero_ic_id_start_measured_payload_velocity_mm_s',
+            'nonzero_ic_id_start_fit_swing_mm',
+            'nonzero_ic_id_start_fit_velocity_mm_s',
+            'nonzero_ic_id_start_peak_confirmation_delay_ms',
+            'nonzero_ic_initial_delay_tau_s',
             'nonzero_ic_fit_amplitude_mm',
             'nonzero_ic_fit_rmse_mm',
             'nonzero_ic_fit_nrmse',
@@ -932,7 +1206,9 @@ class AdaptivePaperTdfPlayer(Node):
             return
 
         now = time.monotonic()
-        if self.args.profile != 'nonzero-ic':
+        if self.args.profile == 'coupling-id':
+            start_delay_s = self.args.pulse_pre_delay_s
+        elif self.args.profile != 'nonzero-ic':
             start_delay_s = 0.0
         elif self.args.excite:
             # With --excite the trolley itself pumps the payload, so STREAM must
@@ -943,7 +1219,11 @@ class AdaptivePaperTdfPlayer(Node):
         activation_label = (
             'closed-loop swing-up begins'
             if self.args.profile == 'nonzero-ic' and self.args.excite
-            else 'Nonzero-IC TRAJ activates'
+            else (
+                'controller-timed coupling-ID arming begins'
+                if self.args.profile == 'coupling-id'
+                else 'Nonzero-IC TRAJ activates'
+            )
         )
         if self._auto_start_ready_wall is None:
             self._auto_start_ready_wall = now
@@ -988,7 +1268,7 @@ class AdaptivePaperTdfPlayer(Node):
         if now - self.latest_payload_wall > self.args.payload_fresh_timeout:
             return False
         if (
-            self.args.profile == 'nonzero-ic'
+            self.args.profile in ('nonzero-ic', 'coupling-id')
             and self.args.require_encoder_health
             and not self._encoder_health_ready(now)
         ):
@@ -1077,6 +1357,20 @@ class AdaptivePaperTdfPlayer(Node):
             return
         self.motion_started = True
         self.run_start_wall = time.monotonic()
+        if self.args.profile == 'coupling-id':
+            self.wall_start = None
+            self.phase = 'arm_profile'
+            self.coupling_id_peak_excursion_mm = 0.0
+            try:
+                self._arm_coupling_id_profile(self.run_start_wall)
+            except (NonzeroIcNotReady, ValueError) as exc:
+                self.wall_start = self.run_start_wall
+                self.phase = 'residual'
+                self._abort_without_estimate(
+                    0.0,
+                    reason=f'Cannot arm coupling-ID profile safely: {exc}',
+                )
+            return
         if self.args.profile == 'nonzero-ic':
             # The TRAJ controller is active, but keep streaming zero until the
             # freely swinging payload reaches a state whose closed-form
@@ -1097,15 +1391,22 @@ class AdaptivePaperTdfPlayer(Node):
                     f'swing-up to {self.args.excite_target_angle_deg:.1f}deg; '
                     f'anchor={self.excite_start_cart_q_mm:.1f}mm.')
             else:
-                self.phase = 'wait_peak'
+                self.phase = (
+                    'wait_peak' if getattr(self.args, 'nonzero_ic_robust', False)
+                    else 'wait_id_peak')
                 self.get_logger().info(
                     'MOTION_START received; holding the trolley at zero velocity '
-                    'until a forward-only nonzero-IC solution is available')
+                    + (
+                        'until a forward-only nonzero-IC solution is available'
+                        if getattr(self.args, 'nonzero_ic_robust', False) else
+                        'until the positive peak that defines the NZIC '
+                        'identification-start state t0'
+                    ))
             return
         self.phase = 'maneuver'
         self.wall_start = time.monotonic()
         if (
-            self.args.profile != 'nonzero-ic'
+            self.args.profile not in ('nonzero-ic', 'coupling-id')
             and self.latest_payload_abs_mm is not None
             and self.latest_payload_time is not None
         ):
@@ -1387,8 +1688,47 @@ class AdaptivePaperTdfPlayer(Node):
 
         if (
             self.args.profile == 'nonzero-ic'
+            and self.phase == 'wait_id_peak'
+            and self.args.nonzero_ic_start_at_peak
+        ):
+            cart_velocity_mm_s = (
+                None if cart_sample is None else 1000.0 * float(
+                    cart_sample.vx if self.args.axis == 'x' else cart_sample.vy
+                )
+            )
+            if (
+                not math.isfinite(payload_time)
+                or not math.isfinite(self.latest_swing_mm)
+                or cart_velocity_mm_s is None
+                or not math.isfinite(cart_velocity_mm_s)
+                or abs(cart_velocity_mm_s) > 5.0
+            ):
+                self.nonzero_ic_pre_id_peak_samples.clear()
+            else:
+                peak_samples = self.nonzero_ic_pre_id_peak_samples
+                if peak_samples and payload_time < peak_samples[-1].time_s:
+                    peak_samples.clear()
+                if not peak_samples or payload_time > peak_samples[-1].time_s:
+                    peak_samples.append(PositionPeakSample(
+                        time_s=payload_time,
+                        swing_mm=self.latest_swing_mm,
+                        angle_deg=payload_angle_deg,
+                        cart_velocity_mm_s=cart_velocity_mm_s,
+                    ))
+                    cutoff_s = payload_time - 3.0
+                    self.nonzero_ic_pre_id_peak_samples = [
+                        sample for sample in peak_samples
+                        if sample.time_s >= cutoff_s
+                    ]
+
+        if (
+            self.args.profile == 'nonzero-ic'
             and self.wall_start is None
-            and (not self.args.excite or self.id_hold_start_wall is not None)
+            and (
+                not self.args.excite
+                or self.id_hold_start_wall is not None
+                or self.nonzero_ic_direct_state_wait_start_wall is not None
+            )
             and math.isfinite(self.latest_payload_time)
             and math.isfinite(self.latest_swing_mm)
         ):
@@ -1397,7 +1737,14 @@ class AdaptivePaperTdfPlayer(Node):
                 self.latest_swing_mm,
             ))
             history_s = max(self.args.tau + 1.0, 1.25 * self.args.tau)
-            cutoff_time = self.latest_payload_time - history_s
+            cutoff_time = (
+                self.nonzero_ic_id_start_payload_time
+                if (
+                    not self.args.nonzero_ic_robust
+                    and self.nonzero_ic_id_start_payload_time is not None
+                )
+                else self.latest_payload_time - history_s
+            )
             self.nonzero_ic_swing_samples = [
                 sample
                 for sample in self.nonzero_ic_swing_samples
@@ -1423,7 +1770,7 @@ class AdaptivePaperTdfPlayer(Node):
                 self.residual_samples.append((residual_t, self.latest_swing_mm))
 
         if (
-            self.args.profile != 'nonzero-ic'
+            self.args.profile not in ('nonzero-ic', 'coupling-id')
             and self.motion_started
             and self.identifier.t0 is None
         ):
@@ -2233,13 +2580,29 @@ class AdaptivePaperTdfPlayer(Node):
         if not self.nonzero_ic_swing_samples:
             self._last_nonzero_ic_fit_error = 'no free-swing samples are available'
             raise NonzeroIcNotReady(self._last_nonzero_ic_fit_error)
-        end_time_s = self.nonzero_ic_swing_samples[-1][0]
-        window_start_s = end_time_s - self.args.tau
-        window = [
-            sample
-            for sample in self.nonzero_ic_swing_samples
-            if sample[0] >= window_start_s
-        ]
+        latest_time_s = self.nonzero_ic_swing_samples[-1][0]
+        if (
+            not self.args.nonzero_ic_robust
+            and self.nonzero_ic_id_start_payload_time is not None
+        ):
+            window_start_s = self.nonzero_ic_id_start_payload_time
+            end_time_s = min(
+                latest_time_s,
+                window_start_s + self.args.tau,
+            )
+            window = [
+                sample
+                for sample in self.nonzero_ic_swing_samples
+                if window_start_s <= sample[0] <= end_time_s
+            ]
+        else:
+            end_time_s = latest_time_s
+            window_start_s = end_time_s - self.args.tau
+            window = [
+                sample
+                for sample in self.nonzero_ic_swing_samples
+                if sample[0] >= window_start_s
+            ]
         if len(window) < self.args.nonzero_ic_min_fit_samples:
             self._last_nonzero_ic_fit_error = (
                 f'adaptive frequency fit has {len(window)}/'
@@ -2250,7 +2613,12 @@ class AdaptivePaperTdfPlayer(Node):
             self._fit_nonzero_ic_angle_amplitude_deg(window_start_s, end_time_s)
         )
         window_duration_s = window[-1][0] - window[0][0]
-        minimum_window_s = max(0.5, 0.90 * self.args.tau)
+        minimum_window_s = max(
+            0.5,
+            (0.99 if (
+                not self.args.nonzero_ic_robust
+                and self.nonzero_ic_id_start_payload_time is not None
+            ) else 0.90) * self.args.tau)
         if window_duration_s < minimum_window_s:
             self._last_nonzero_ic_fit_error = (
                 f'adaptive frequency window is {window_duration_s:.2f}/'
@@ -2335,22 +2703,181 @@ class AdaptivePaperTdfPlayer(Node):
             )
         return estimate
 
+    def _current_nonzero_ic_world_state(self) -> tuple[float, float]:
+        """Return the latest world-axis swing and absolute payload velocity."""
+        if self.latest_swing_mm is None or not math.isfinite(self.latest_swing_mm):
+            raise NonzeroIcNotReady('initial swing measurement is unavailable')
+        filtered_relative_velocity_mm_s = (
+            self.latest_payload_rel_vx_mm_s
+            if self.args.axis == 'x'
+            else self.latest_payload_rel_vy_mm_s)
+        raw_relative_velocity_mm_s = (
+            getattr(self, 'latest_payload_rel_raw_vx_mm_s', None)
+            if self.args.axis == 'x'
+            else getattr(self, 'latest_payload_rel_raw_vy_mm_s', None))
+        # The direct-state experiment must not gate on the phase-lagged EMA
+        # velocity. Prefer the encoder's raw position derivative; retain the
+        # filtered signal as a compatibility fallback for older publishers.
+        relative_velocity_mm_s = (
+            raw_relative_velocity_mm_s
+            if getattr(self.args, 'nonzero_ic_direct_state_start', False)
+            and raw_relative_velocity_mm_s is not None
+            and math.isfinite(raw_relative_velocity_mm_s)
+            else filtered_relative_velocity_mm_s)
+        cart_sample = self.latest_cart_state_sample or self.latest_gantry_state_sample
+        if relative_velocity_mm_s is None or cart_sample is None:
+            raise NonzeroIcNotReady('initial payload velocity measurement is unavailable')
+        cart_velocity_mm_s = 1000.0 * float(
+            cart_sample.vx if self.args.axis == 'x' else cart_sample.vy)
+        return (
+            float(self.latest_swing_mm),
+            float(relative_velocity_mm_s) + cart_velocity_mm_s,
+        )
+
+    def _maybe_capture_nonzero_ic_id_start(self, now: float) -> bool:
+        """Latch the paper's t0 state at a confirmed position peak."""
+        if (
+            self.latest_payload_wall is None
+            or now - self.latest_payload_wall > self.args.payload_fresh_timeout
+            or self.latest_payload_time is None
+        ):
+            reason = 'payload state is not fresh at the requested ID start'
+        elif self.args.nonzero_ic_start_at_peak:
+            if self.payload_clock_offset_s is None:
+                reason = 'payload clock is not calibrated for peak backdating'
+            else:
+                peak = confirmed_positive_position_peak(
+                    self.nonzero_ic_pre_id_peak_samples,
+                    self.direction,
+                    self.args.nonzero_ic_min_fit_amplitude_mm,
+                )
+                if peak is None:
+                    reason = (
+                        'waiting for a confirmed positive swing-position peak '
+                        'with the trolley stationary')
+                else:
+                    self._latch_nonzero_ic_id_start(
+                        now=now,
+                        sample_time_s=peak.time_s,
+                        world_swing_mm=peak.swing_mm,
+                        world_velocity_mm_s=peak.cart_velocity_mm_s,
+                        angle_deg=peak.angle_deg,
+                        pre_id_samples=self.nonzero_ic_pre_id_peak_samples,
+                        source='position peak (relative velocity zero)',
+                    )
+                    return True
+        else:
+            try:
+                world_swing_mm, world_velocity_mm_s = (
+                    self._current_nonzero_ic_world_state())
+            except NonzeroIcNotReady as exc:
+                reason = str(exc)
+            else:
+                self._latch_nonzero_ic_id_start(
+                    now=now,
+                    sample_time_s=float(self.latest_payload_time),
+                    world_swing_mm=world_swing_mm,
+                    world_velocity_mm_s=world_velocity_mm_s,
+                    angle_deg=self._excite_axis_angle_deg(),
+                    pre_id_samples=[],
+                    source='live state (peak gate disabled)',
+                )
+                return True
+        if now - self._last_nonzero_ic_wait_log_wall >= 1.0:
+            self._last_nonzero_ic_wait_reason = reason
+            self._last_nonzero_ic_wait_log_wall = now
+            self.get_logger().info(f'Holding zero; {reason}')
+        return False
+
+    def _latch_nonzero_ic_id_start(
+        self,
+        *,
+        now: float,
+        sample_time_s: float,
+        world_swing_mm: float,
+        world_velocity_mm_s: float,
+        angle_deg: float | None,
+        pre_id_samples: list[PositionPeakSample],
+        source: str,
+    ) -> None:
+        """Preserve the measured peak and already-observed ID-window samples."""
+        self.nonzero_ic_id_start_payload_time = float(sample_time_s)
+        self.nonzero_ic_id_start_wall = (
+            payload_wall_at_time(
+                self.nonzero_ic_id_start_payload_time,
+                self.payload_clock_offset_s)
+            if self.payload_clock_offset_s is not None
+            else float(self.latest_payload_wall)
+        )
+        self.nonzero_ic_id_start_measured_swing_mm = float(world_swing_mm)
+        self.nonzero_ic_id_start_measured_payload_velocity_mm_s = (
+            float(world_velocity_mm_s))
+        self.nonzero_ic_id_start_fit_swing_mm = None
+        self.nonzero_ic_id_start_fit_velocity_mm_s = None
+        self.nonzero_ic_id_start_peak_confirmation_delay_ms = (
+            1000.0 * max(0.0, now - self.nonzero_ic_id_start_wall))
+        self.id_hold_start_wall = self.nonzero_ic_id_start_wall
+        self.nonzero_ic_swing_samples = [
+            (self.nonzero_ic_id_start_payload_time, world_swing_mm)
+        ]
+        self.nonzero_ic_angle_samples = (
+            [] if angle_deg is None or not math.isfinite(angle_deg)
+            else [(self.nonzero_ic_id_start_payload_time, angle_deg)]
+        )
+        for sample in pre_id_samples:
+            if sample.time_s <= self.nonzero_ic_id_start_payload_time:
+                continue
+            self.nonzero_ic_swing_samples.append((
+                sample.time_s, sample.swing_mm))
+            if sample.angle_deg is not None and math.isfinite(sample.angle_deg):
+                self.nonzero_ic_angle_samples.append((
+                    sample.time_s, sample.angle_deg))
+        self.nonzero_ic_pre_id_peak_samples = []
+        fixed_five_switch = is_fixed_model_nzic(self.args)
+        if fixed_five_switch:
+            self.phase = 'wait_peak'
+            self.get_logger().info(
+                'Captured fixed-model NZIC initial state from '
+                f'{source}: x0={world_swing_mm:.3f}mm, '
+                f'v0={world_velocity_mm_s:.3f}mm/s, '
+                f't0 backdated '
+                f'{self.nonzero_ic_id_start_peak_confirmation_delay_ms:.1f}ms; '
+                f'known omega={self.args.nonzero_ic_omega_rad_s:.6f}rad/s; '
+                'no system identification; exact profile activation is '
+                f'{fixed_model_delay_s(self.args):.6f}s after t0')
+        else:
+            self.phase = 'id_hold'
+            self.get_logger().info(
+                'Captured NZIC identification-start state from '
+                f'{source}: x0={world_swing_mm:.3f}mm, '
+                f'v0={world_velocity_mm_s:.3f}mm/s, '
+                f't0 backdated '
+                f'{self.nonzero_ic_id_start_peak_confirmation_delay_ms:.1f}ms; '
+                f'beginning fixed {self.args.tau:.3f}s free-swing ID window')
+
     def _configure_nonzero_ic_schedule(
         self, state_capture_wall_override: float | None = None
     ) -> float:
-        """Capture the fitted live state and solve the supplied closed form.
+        """Solve the NZIC schedule for a prescribed activation wall time.
 
-        Return the monotonic wall time represented by the captured state.  A
-        frequency grid fit can take several control ticks, so the fitted state
-        is projected from the latest payload sample to this time before the
-        closed-form schedule is solved.
+        In the nonrobust paper path, the state captured at the beginning of
+        the fixed ID window is supplied to the solver; only frequency comes
+        from the subsequent fit. The t0-to-actuation delay is supplied as tau.
+        Other paths retain their existing live-state behavior.
         """
         frequency_estimate: FreeSwingFrequencyEstimate | None = None
         fitted_swing_mm: float | None = None
         fitted_relative_velocity_mm_s: float | None = None
         fitted_command_start_swing_mm: float | None = None
         fitted_command_start_relative_velocity_mm_s: float | None = None
-        state_capture_wall = time.monotonic()
+        paper_id_start_state = False
+        activation_wall = (
+            time.monotonic()
+            if state_capture_wall_override is None
+            else float(state_capture_wall_override)
+        )
+        state_capture_wall = activation_wall
+        initial_delay_s = 0.0
         state_prediction_age_s = 0.0
         if self.args.nonzero_ic_adaptive_frequency:
             if (
@@ -2361,26 +2888,42 @@ class AdaptivePaperTdfPlayer(Node):
                 raise NonzeroIcNotReady(
                     'calibrated payload sample time is unavailable')
             frequency_estimate = self._update_nonzero_ic_frequency_estimate()
-            # The grid fit above is intentionally performed before selecting
-            # the command-start state.  Project the fitted sinusoid across the
-            # elapsed wall time so solver latency does not make x0/v0 stale.
-            state_capture_wall = (
-                time.monotonic()
-                if state_capture_wall_override is None
-                else float(state_capture_wall_override)
-            )
-            projected_payload_time = payload_time_at_wall(
-                state_capture_wall,
-                self.payload_clock_offset_s,
-            )
-            state_prediction_age_s = max(
-                0.0,
-                projected_payload_time - self.latest_payload_time,
-            )
-            fitted_swing_mm, fitted_relative_velocity_mm_s = (
-                frequency_estimate.oscillation_state_at(projected_payload_time)
-            )
-            command_start_wall = state_capture_wall - (
+            if (
+                not self.args.nonzero_ic_robust
+                and self.nonzero_ic_id_start_wall is not None
+                and self.nonzero_ic_id_start_payload_time is not None
+            ):
+                # Paper convention: x0 and v0 are the measured state at t0,
+                # while the later fit identifies frequency and provides an
+                # independent state cross-check. The full wait to actuation
+                # enters the closed form explicitly as tau.
+                paper_id_start_state = True
+                state_capture_wall = self.nonzero_ic_id_start_wall
+                initial_delay_s = max(
+                    0.0, activation_wall - self.nonzero_ic_id_start_wall)
+                fitted_swing_mm, fitted_relative_velocity_mm_s = (
+                    frequency_estimate.oscillation_state_at(
+                        self.nonzero_ic_id_start_payload_time))
+                self.nonzero_ic_id_start_fit_swing_mm = fitted_swing_mm
+                self.nonzero_ic_id_start_fit_velocity_mm_s = (
+                    fitted_relative_velocity_mm_s)
+                state_prediction_age_s = initial_delay_s
+            else:
+                # Preserve the earlier live-state convention for the separate
+                # robust project and for fixed/manual compatibility paths.
+                projected_payload_time = payload_time_at_wall(
+                    state_capture_wall,
+                    self.payload_clock_offset_s,
+                )
+                state_prediction_age_s = max(
+                    0.0,
+                    projected_payload_time - self.latest_payload_time,
+                )
+                fitted_swing_mm, fitted_relative_velocity_mm_s = (
+                    frequency_estimate.oscillation_state_at(
+                        projected_payload_time))
+
+            command_start_wall = activation_wall - (
                 1.0e-3 * self.args.timed_profile_actuation_lead_ms
                 if self.args.controller_timed_profile
                 else 0.0
@@ -2395,8 +2938,67 @@ class AdaptivePaperTdfPlayer(Node):
             ) = frequency_estimate.oscillation_state_at(
                 command_start_payload_time)
 
+        fixed_five_switch = is_fixed_model_nzic(self.args)
+        direct_state_start = getattr(
+            self.args, 'nonzero_ic_direct_state_start', False)
+        direct_fit_window_s = getattr(
+            self.args, 'nonzero_ic_direct_fit_window_s', 0.0)
+        if (
+            direct_state_start
+            and not self.args.nonzero_ic_adaptive_frequency
+            and direct_fit_window_s > 0.0
+        ):
+            if self.latest_payload_time is None:
+                raise NonzeroIcNotReady(
+                    'timestamped payload history is unavailable for the '
+                    'direct-state position fit')
+            fit_omega = (
+                self.args.excite_omega_rad_s
+                if self.args.excite_omega_rad_s > 0.0
+                else self.args.nonzero_ic_omega_rad_s)
+            fit_after = self.latest_payload_time - direct_fit_window_s
+            fit_samples = [
+                sample for sample in self.nonzero_ic_swing_samples
+                if sample[0] >= fit_after
+            ]
+            try:
+                direct_fit = fit_free_swing_at_fixed_frequency(
+                    fit_samples, fit_omega)
+            except ValueError as exc:
+                raise NonzeroIcNotReady(str(exc)) from exc
+            fitted_swing_mm, fitted_relative_velocity_mm_s = (
+                direct_fit.oscillation_state_at(self.latest_payload_time))
+        if (
+            fixed_five_switch
+            and not direct_state_start
+            and self.nonzero_ic_id_start_wall is None
+        ):
+            raise NonzeroIcNotReady(
+                'fixed five-switch initial peak has not been captured')
+        if fixed_five_switch and not direct_state_start:
+            # Known-model experiment: t0 is the measured excitation peak and
+            # the professor's closed form receives that state plus the full
+            # prescribed free-evolution delay. No frequency fit is performed.
+            paper_id_start_state = True
+            state_capture_wall = self.nonzero_ic_id_start_wall
+            initial_delay_s = max(
+                0.0, activation_wall - self.nonzero_ic_id_start_wall)
+            state_prediction_age_s = initial_delay_s
+
+        if paper_id_start_state:
+            captured_swing = self.nonzero_ic_id_start_measured_swing_mm
+            captured_velocity = (
+                self.nonzero_ic_id_start_measured_payload_velocity_mm_s)
+            if (captured_swing is None or captured_velocity is None
+                    or not math.isfinite(captured_swing)
+                    or not math.isfinite(captured_velocity)):
+                raise NonzeroIcNotReady(
+                    'measured ID-start swing or velocity is unavailable')
+
         if self.args.initial_swing_mm is not None:
             world_swing_mm = float(self.args.initial_swing_mm)
+        elif paper_id_start_state:
+            world_swing_mm = float(captured_swing)
         elif fitted_swing_mm is not None:
             world_swing_mm = fitted_swing_mm
         elif self.latest_swing_mm is not None and math.isfinite(self.latest_swing_mm):
@@ -2411,16 +3013,27 @@ class AdaptivePaperTdfPlayer(Node):
             world_payload_velocity_mm_s = float(
                 self.args.initial_payload_velocity_mm_s
             )
+        elif paper_id_start_state:
+            # Already world-axis velocity at t0: do not add the *current*
+            # cart velocity measured several seconds after capture.
+            world_payload_velocity_mm_s = float(captured_velocity)
         else:
+            raw_relative_velocity_mm_s = (
+                getattr(self, 'latest_payload_rel_raw_vx_mm_s', None)
+                if self.args.axis == 'x'
+                else getattr(self, 'latest_payload_rel_raw_vy_mm_s', None))
+            filtered_relative_velocity_mm_s = (
+                self.latest_payload_rel_vx_mm_s
+                if self.args.axis == 'x'
+                else self.latest_payload_rel_vy_mm_s)
             relative_velocity_mm_s = (
                 fitted_relative_velocity_mm_s
                 if fitted_relative_velocity_mm_s is not None
-                else (
-                    self.latest_payload_rel_vx_mm_s
-                    if self.args.axis == 'x'
-                    else self.latest_payload_rel_vy_mm_s
-                )
-            )
+                else raw_relative_velocity_mm_s
+                if direct_state_start
+                and raw_relative_velocity_mm_s is not None
+                and math.isfinite(raw_relative_velocity_mm_s)
+                else filtered_relative_velocity_mm_s)
             cart_sample = self.latest_cart_state_sample or self.latest_gantry_state_sample
             if relative_velocity_mm_s is None or cart_sample is None:
                 raise ValueError(
@@ -2438,6 +3051,77 @@ class AdaptivePaperTdfPlayer(Node):
         if not math.isfinite(world_payload_velocity_mm_s):
             raise ValueError('initial payload velocity must be finite')
 
+        if direct_state_start:
+            # The payload message describes an encoder sample that can be a
+            # few stream periods old by the time this callback issues the
+            # command. Project only over that measured transport age so the
+            # direct gate and solver represent command-start state. This is
+            # deliberately not the former multi-second peak propagation.
+            queue_age_ms = getattr(
+                self, 'latest_payload_queue_delay_ms', None)
+            encoder_age_ms = getattr(
+                self, 'latest_payload_encoder_sample_age_ms', None)
+            effective_age_ms = effective_payload_sample_age_ms(
+                queue_age_ms, encoder_age_ms)
+            measured_age_ms = (
+                0.0 if effective_age_ms is None else effective_age_ms)
+            future_lead_s = max(
+                0.0, activation_wall - time.monotonic())
+            projection_s = 1.0e-3 * measured_age_ms + future_lead_s
+            if projection_s > 0.0:
+                # State prediction and shaper design are intentionally
+                # separate. In robustness experiments, excite_omega is the
+                # best available short-horizon plant model while
+                # nonzero_ic_omega remains the deliberately mismatched
+                # nominal shaper frequency.
+                projection_omega = (
+                    self.args.excite_omega_rad_s
+                    if self.args.excite_omega_rad_s > 0.0
+                    else self.args.nonzero_ic_omega_rad_s)
+                projection_cart_sample = (
+                    self.latest_cart_state_sample
+                    or self.latest_gantry_state_sample)
+                projection_cart_velocity_mm_s = (
+                    0.0
+                    if projection_cart_sample is None
+                    else 1000.0 * float(
+                        projection_cart_sample.vx
+                        if self.args.axis == 'x'
+                        else projection_cart_sample.vy))
+                relative_velocity_mm_s = (
+                    world_payload_velocity_mm_s
+                    - projection_cart_velocity_mm_s)
+                phase = projection_omega * projection_s
+                cosine = math.cos(phase)
+                sine = math.sin(phase)
+                projected_swing_mm = (
+                    world_swing_mm * cosine
+                    + relative_velocity_mm_s * sine / projection_omega)
+                projected_relative_velocity_mm_s = (
+                    -projection_omega * world_swing_mm * sine
+                    + relative_velocity_mm_s * cosine)
+                world_swing_mm = projected_swing_mm
+                world_payload_velocity_mm_s = (
+                    projected_relative_velocity_mm_s
+                    + projection_cart_velocity_mm_s)
+                state_prediction_age_s = projection_s
+
+        if paper_id_start_state and frequency_estimate is not None:
+            # Keep the command-start diagnostic consistent with the measured
+            # t0 state used by the solver, rather than the independent fit
+            # whose phase was the source of the IC mismatch.
+            omega_fit = frequency_estimate.omega_n_rad_s
+            phase_to_command = omega_fit * max(
+                0.0, command_start_wall - state_capture_wall)
+            cosine = math.cos(phase_to_command)
+            sine = math.sin(phase_to_command)
+            fitted_command_start_swing_mm = (
+                world_swing_mm * cosine
+                + world_payload_velocity_mm_s * sine / omega_fit)
+            fitted_command_start_relative_velocity_mm_s = (
+                -omega_fit * world_swing_mm * sine
+                + world_payload_velocity_mm_s * cosine)
+
         # The closed form is written in a positive direction-of-travel frame.
         # Transform world-axis measurements for negative moves, then transform
         # the resulting positive velocity command back in _axis_velocity_for_time.
@@ -2445,7 +3129,50 @@ class AdaptivePaperTdfPlayer(Node):
         signed_payload_velocity_mm_s = (
             self.direction * world_payload_velocity_mm_s
         )
-        if self.args.nonzero_ic_start_at_peak:
+        if direct_state_start:
+            swing_error_mm = (
+                signed_swing_mm
+                - self.args.nonzero_ic_direct_target_swing_mm)
+            velocity_error_mm_s = (
+                signed_payload_velocity_mm_s
+                - self.args.nonzero_ic_direct_target_velocity_mm_s)
+            if (
+                abs(swing_error_mm)
+                > self.args.nonzero_ic_direct_swing_tolerance_mm
+                or abs(velocity_error_mm_s)
+                > self.args.nonzero_ic_direct_velocity_tolerance_mm_s
+            ):
+                raise NonzeroIcNotReady(
+                    'waiting for measured command-start state: '
+                    f'x={signed_swing_mm:.2f}mm '
+                    f'(target {self.args.nonzero_ic_direct_target_swing_mm:.2f}'
+                    f'+/-{self.args.nonzero_ic_direct_swing_tolerance_mm:.2f}), '
+                    f'v={signed_payload_velocity_mm_s:.2f}mm/s '
+                    f'(target '
+                    f'{self.args.nonzero_ic_direct_target_velocity_mm_s:.2f}'
+                    f'+/-'
+                    f'{self.args.nonzero_ic_direct_velocity_tolerance_mm_s:.2f})'
+                )
+            self.nonzero_ic_predicted_command_start_swing_mm = (
+                world_swing_mm)
+            self.nonzero_ic_predicted_command_start_payload_velocity_mm_s = (
+                world_payload_velocity_mm_s)
+            if self.args.nonzero_ic_direct_use_target_state:
+                # The live projection is the trigger, but this controlled
+                # validation experiment evaluates the professor's prescribed
+                # command-start IC exactly. Keep the projected state above as
+                # a diagnostic and use the requested target for the solver.
+                signed_swing_mm = (
+                    self.args.nonzero_ic_direct_target_swing_mm)
+                signed_payload_velocity_mm_s = (
+                    self.args.nonzero_ic_direct_target_velocity_mm_s)
+                world_swing_mm = self.direction * signed_swing_mm
+                world_payload_velocity_mm_s = (
+                    self.direction * signed_payload_velocity_mm_s)
+        if (
+            self.args.nonzero_ic_start_at_peak
+            and (self.args.nonzero_ic_robust or self.nonzero_ic_id_start_wall is None)
+        ):
             velocity_tolerance = (
                 self.args.nonzero_ic_peak_velocity_tolerance_mm_s
             )
@@ -2511,7 +3238,9 @@ class AdaptivePaperTdfPlayer(Node):
             self.args.nonzero_ic_shaper_omega_rad_s,
         )
         shaper_frequency_mode = (
-            'fixed'
+            'fixed-model'
+            if fixed_five_switch
+            else 'fixed'
             if self.args.nonzero_ic_shaper_omega_rad_s > 0.0
             else (
                 'amplitude-corrected-scaled-fit'
@@ -2520,8 +3249,77 @@ class AdaptivePaperTdfPlayer(Node):
             )
         )
         robust_solution: RobustNonzeroIcShaper | None = None
+        five_switch_solution: NonzeroIcFiveSwitchShaper | None = None
+        three_segment_solution: NonzeroIcThreeSegmentReversal | None = None
         try:
-            if self.args.nonzero_ic_robust:
+            if getattr(
+                self.args, 'nonzero_ic_three_segment_reversal', False
+            ):
+                three_segment_solution = solve_nonzero_ic_three_segment_reversal(
+                    initial_swing_mm=signed_swing_mm,
+                    # A confirmed position extremum defines the design IC.
+                    # Relative payload velocity is exactly zero there; the
+                    # small measured cart-velocity residue remains a logged
+                    # diagnostic rather than contaminating the schedule.
+                    initial_payload_velocity_mm_s=0.0,
+                    target_distance_mm=self.args.target_distance_mm,
+                    maximum_speed_mm_s=(
+                        self.args.nonzero_ic_max_command_speed_mm_s
+                    ),
+                    omega_n_rad_s=omega_n,
+                    initial_delay_s=initial_delay_s,
+                )
+                solution = None
+                positive_profile_events = (
+                    three_segment_solution.velocity_events()
+                )
+                schedule_tail_s = three_segment_solution.tail_s
+                schedule_amplitudes = tuple(
+                    velocity / self.vmax_abs_mm_s
+                    for velocity in three_segment_solution.velocities_mm_s
+                )
+                terminal_position_residual_mm = (
+                    three_segment_solution.terminal_position_residual_mm
+                )
+                terminal_velocity_residual_mm_s = (
+                    three_segment_solution.terminal_velocity_residual_mm_s
+                )
+            elif getattr(
+                self.args, 'nonzero_ic_five_switch', False
+            ):
+                five_switch_solution = solve_nonzero_ic_five_switch(
+                    initial_swing_mm=signed_swing_mm,
+                    initial_payload_velocity_mm_s=signed_payload_velocity_mm_s,
+                    maximum_speed_mm_s=self.vmax_abs_mm_s,
+                    omega_n_rad_s=omega_n,
+                    move_duration_s=self.tf,
+                    initial_delay_s=initial_delay_s,
+                    maximum_absolute_gain=(
+                        self.args.nonzero_ic_max_command_speed_mm_s
+                        / self.vmax_abs_mm_s
+                    ),
+                    require_forward_only=(
+                        not getattr(
+                            self.args,
+                            'nonzero_ic_five_switch_allow_reversal',
+                            False,
+                        )
+                    ),
+                )
+                solution = None
+                positive_profile_events = tuple(
+                    (time_s, gain * self.vmax_abs_mm_s)
+                    for time_s, gain in five_switch_solution.gain_events()
+                )
+                schedule_tail_s = five_switch_solution.tail_s
+                schedule_amplitudes = five_switch_solution.amplitudes
+                terminal_position_residual_mm = (
+                    five_switch_solution.terminal_position_residual_mm
+                )
+                terminal_velocity_residual_mm_s = (
+                    five_switch_solution.terminal_velocity_residual_mm_s
+                )
+            elif self.args.nonzero_ic_robust:
                 robust_solution = solve_robust_nonzero_ic_shaper(
                     initial_swing_mm=signed_swing_mm,
                     initial_payload_velocity_mm_s=signed_payload_velocity_mm_s,
@@ -2552,21 +3350,22 @@ class AdaptivePaperTdfPlayer(Node):
                     maximum_speed_mm_s=self.vmax_abs_mm_s,
                     omega_n_rad_s=omega_n,
                     move_duration_s=self.tf,
+                    initial_delay_s=initial_delay_s,
                     maximum_absolute_gain=(
                         self.args.nonzero_ic_max_command_speed_mm_s
                         / self.vmax_abs_mm_s
                     ),
+                    allow_separated_pulses=getattr(
+                        self.args, 'nonzero_ic_two_switch_professor', False),
                 )
                 if not solution.is_forward_only:
                     raise NonzeroIcNotReady(
                         f'forward-only gains not ready: A0={solution.A0:.6f}, '
                         f'A1={solution.A1:.6f}'
                     )
-                positive_profile_events = (
-                    (0.0, solution.A0 * self.vmax_abs_mm_s),
-                    (solution.switch_time_s, self.vmax_abs_mm_s),
-                    (self.tf, solution.A1 * self.vmax_abs_mm_s),
-                    (self.tf + solution.switch_time_s, 0.0),
+                positive_profile_events = tuple(
+                    (time_s, gain * self.vmax_abs_mm_s)
+                    for time_s, gain in solution.gain_events()
                 )
                 schedule_tail_s = solution.switch_time_s
                 schedule_amplitudes = (solution.A0, solution.A1, 0.0)
@@ -2629,6 +3428,7 @@ class AdaptivePaperTdfPlayer(Node):
         self.nonzero_ic_initial_payload_velocity_mm_s = (
             world_payload_velocity_mm_s
         )
+        self.nonzero_ic_initial_delay_s = initial_delay_s
         self.nonzero_ic_predicted_peak_swing_mm = world_swing_mm
         self.nonzero_ic_predicted_peak_payload_velocity_mm_s = (
             world_payload_velocity_mm_s
@@ -2643,7 +3443,7 @@ class AdaptivePaperTdfPlayer(Node):
             )
             command_cart_velocity_mm_s = (
                 0.0
-                if command_cart_sample is None
+                if paper_id_start_state or command_cart_sample is None
                 else 1000.0 * float(
                     command_cart_sample.vx
                     if self.args.axis == 'x'
@@ -2668,6 +3468,8 @@ class AdaptivePaperTdfPlayer(Node):
         )
         self.nonzero_ic_used_omega_rad_s = omega_n
         self.nonzero_ic_robust_solution = robust_solution
+        self.nonzero_ic_five_switch_solution = five_switch_solution
+        self.nonzero_ic_three_segment_solution = three_segment_solution
         self.nonzero_ic_profile_events = positive_profile_events
         self.initial_velocity_mm_s = (
             self.direction * positive_profile_events[0][1]
@@ -2681,7 +3483,13 @@ class AdaptivePaperTdfPlayer(Node):
             if frequency_estimate is not None
             else 'nonzero_ic_closed_form'
         )
-        if robust_solution is not None:
+        if five_switch_solution is not None:
+            source_base = 'nonzero_ic_five_switch'
+        elif three_segment_solution is not None:
+            source_base = 'nonzero_ic_three_segment_reversal'
+        elif getattr(self.args, 'nonzero_ic_two_switch_professor', False):
+            source_base = 'nonzero_ic_two_switch_professor'
+        elif robust_solution is not None:
             source_base += (
                 f'_robust_band_{robust_solution.frequency_band_fraction:.4f}'
             )
@@ -2738,10 +3546,48 @@ class AdaptivePaperTdfPlayer(Node):
                 f'{robust_solution.baseline_worst_case_residual_fraction:.4f}, '
             )
         )
+        five_switch_log = (
+            ''
+            if five_switch_solution is None
+            else (
+                'nonzero_ic_five_switch=exact_closed_form, '
+                f'amplitudes={five_switch_solution.amplitudes}, '
+                f'impulse_times={five_switch_solution.impulse_times_s}s, '
+                f'gain_range=[{five_switch_solution.minimum_gain:.6f}, '
+                f'{five_switch_solution.maximum_gain:.6f}], '
+                f'derivative_error='
+                f'{five_switch_solution.derivative_condition_error:.3e}, '
+            )
+        )
+        three_segment_log = (
+            ''
+            if three_segment_solution is None
+            else (
+                'nonzero_ic_three_segment_reversal=exact_linear_solve, '
+                f'segment_dt={three_segment_solution.segment_duration_s:.6f}s, '
+                f'velocities={three_segment_solution.velocities_mm_s}mm/s, '
+                f'positions={three_segment_solution.event_positions_mm}mm, '
+            )
+        )
+        if paper_id_start_state and frequency_estimate is not None:
+            self.get_logger().info(
+                'ID-start IC cross-check (solver uses captured state): '
+                f'captured x0={world_swing_mm:.3f}mm, '
+                f'v0={world_payload_velocity_mm_s:.3f}mm/s; '
+                f'five-second-fit t0 x={fitted_swing_mm:.3f}mm, '
+                f'v={fitted_relative_velocity_mm_s:.3f}mm/s; '
+                f'delta_v={world_payload_velocity_mm_s - fitted_relative_velocity_mm_s:+.3f}mm/s'
+            )
         self.get_logger().info(
-            'LOCKED robust nonzero-IC shaper at forward-only profile start: '
-            if robust_solution is not None else
-            'LOCKED nonzero-IC shaper at forward-only profile start: '
+            (
+                'LOCKED nonzero_ic_three_segment_reversal: '
+                if three_segment_solution is not None else
+                'LOCKED nonzero_ic_five_switch: '
+                if five_switch_solution is not None else
+                'LOCKED robust nonzero-IC shaper at forward-only profile start: '
+                if robust_solution is not None else
+                'LOCKED nonzero-IC shaper at forward-only profile start: '
+            )
         )
         self.get_logger().info(
             f'x0=[swing={world_swing_mm:.3f}mm, '
@@ -2752,19 +3598,30 @@ class AdaptivePaperTdfPlayer(Node):
             f'(mode={shaper_frequency_mode}, '
             f'scale={self.args.nonzero_ic_shaper_frequency_scale:.6f}), '
             + robust_log
+            + five_switch_log
+            + three_segment_log
             + f'tail={schedule_tail_s:.6f}s, '
-            f'state_prediction={1000.0 * state_prediction_age_s:.1f}ms'
+            f'initial_delay_tau={initial_delay_s:.6f}s, '
+            f'ID-start-to-activation={1000.0 * state_prediction_age_s:.1f}ms'
         )
         if self.nonzero_ic_predicted_command_start_payload_velocity_mm_s is not None:
-            self.get_logger().info(
-                'Actuator-delay model states: '
-                f'command issued {self.args.timed_profile_actuation_lead_ms:.1f}ms '
-                'before the intended physical peak; '
-                f'predicted command-start payload_v='
-                f'{self.nonzero_ic_predicted_command_start_payload_velocity_mm_s:.3f}'
-                'mm/s, predicted physical-peak payload_v='
-                f'{world_payload_velocity_mm_s:.3f}mm/s'
-            )
+            if paper_id_start_state:
+                self.get_logger().info(
+                    'ID-start state propagation: '
+                    f'captured t0 payload_v={world_payload_velocity_mm_s:.3f}mm/s; '
+                    f'model-predicted command-start payload_v='
+                    f'{self.nonzero_ic_predicted_command_start_payload_velocity_mm_s:.3f}mm/s'
+                )
+            else:
+                self.get_logger().info(
+                    'Actuator-delay model states: '
+                    f'command issued {self.args.timed_profile_actuation_lead_ms:.1f}ms '
+                    'before the intended physical peak; '
+                    f'predicted command-start payload_v='
+                    f'{self.nonzero_ic_predicted_command_start_payload_velocity_mm_s:.3f}'
+                    'mm/s, predicted physical-peak payload_v='
+                    f'{world_payload_velocity_mm_s:.3f}mm/s'
+                )
         self.get_logger().info(
             'Nonzero-IC switches: '
             + ', '.join(f'{value:.6f}s' for value in switches)
@@ -2774,7 +3631,7 @@ class AdaptivePaperTdfPlayer(Node):
             f'{terminal_position_residual_mm:.3e}mm, '
             f'{terminal_velocity_residual_mm_s:.3e}mm/s'
         )
-        return state_capture_wall
+        return activation_wall
 
     def _excite_axis_angle_deg(self) -> float | None:
         return (
@@ -2817,7 +3674,7 @@ class AdaptivePaperTdfPlayer(Node):
         return low <= cart_mm <= high
 
     def _runtime_safety_reason(self, now: float) -> str | None:
-        """Return a reason to stop a live nonzero-IC run, or ``None``."""
+        """Return a reason to stop a live safety-gated run, or ``None``."""
         state = self.latest_gantry_state_sample
         if (
             state is None
@@ -2850,10 +3707,16 @@ class AdaptivePaperTdfPlayer(Node):
             )
 
         if self.phase == 'maneuver' and self.start_cart_q_mm is not None:
-            traveled_mm = self.direction * (cart_mm - self.start_cart_q_mm)
-            if traveled_mm > self.args.max_travel_mm:
+            signed_excursion_mm = cart_mm - self.start_cart_q_mm
+            traveled_mm = self.direction * signed_excursion_mm
+            checked_travel_mm = (
+                abs(signed_excursion_mm)
+                if getattr(self.args, 'profile', None) == 'coupling-id'
+                else traveled_mm
+            )
+            if checked_travel_mm > self.args.max_travel_mm:
                 return (
-                    f'actual travel {traveled_mm:.1f}mm exceeded '
+                    f'actual travel {checked_travel_mm:.1f}mm exceeded '
                     f'--max-travel-mm={self.args.max_travel_mm:.1f}mm'
                 )
         return None
@@ -2920,16 +3783,34 @@ class AdaptivePaperTdfPlayer(Node):
                     f'collecting residual swing for {self.args.residual_window:.1f}s. '
                     'The nonzero-IC travel maneuver will not run.')
                 return
-            self.phase = 'id_hold'
-            self.id_hold_start_wall = now
+            if getattr(self.args, 'nonzero_ic_direct_state_start', False):
+                self.phase = 'wait_peak'
+                self.id_hold_start_wall = None
+                self.nonzero_ic_direct_state_wait_start_wall = now
+                stage_message = (
+                    'Holding zero until the live payload state reaches the '
+                    'requested command-start state; no ID or phase-delay '
+                    'propagation will be used.')
+            elif getattr(self.args, 'nonzero_ic_robust', False):
+                self.phase = 'id_hold'
+                self.id_hold_start_wall = now
+                stage_message = (
+                    f'Holding zero for {self.args.tau:.1f}s of '
+                    'stationary-trolley ID.')
+            else:
+                self.phase = 'wait_id_peak'
+                self.id_hold_start_wall = None
+                self.nonzero_ic_pre_id_peak_samples = []
+                stage_message = (
+                    'Holding zero and waiting for the positive peak that '
+                    'defines the NZIC identification-start state t0.')
             self._publish_stream(0.0, 0.0)
             self._log_row(-(now - self.run_start_wall), 0.0, 0.0)
             self.get_logger().info(
                 f'Bounded swing-up converged and returned to its anchor: '
                 f'|theta|~{cmd.amplitude_est_deg:.2f}deg '
                 f'(target {self.args.excite_target_angle_deg:.1f}deg, '
-                f'cart offset={cart_offset_mm:+.2f}mm). Holding zero for '
-                f'{self.args.tau:.1f}s of stationary-trolley ID.')
+                f'cart offset={cart_offset_mm:+.2f}mm). {stage_message}')
             return
 
         vx, vy = (
@@ -3059,16 +3940,25 @@ class AdaptivePaperTdfPlayer(Node):
             request.vx_mm_s = [0.0] * len(events)
             request.vy_mm_s = [float(event[1]) for event in events]
         self.timed_profile_start_wall = start_wall
-        self.timed_profile_peak_wall = fitted_peak_wall
+        paper_delay_path = (
+            not getattr(self.args, 'nonzero_ic_robust', False)
+            and getattr(self, 'nonzero_ic_id_start_wall', None) is not None
+        )
+        self.timed_profile_peak_wall = (
+            None if paper_delay_path else fitted_peak_wall)
         self.timed_profile_delay_advances_ms = delay_advances_ms
         self.timed_profile_payload_clock_offset_s = self.payload_clock_offset_s
         self.timed_profile_arm_payload_queue_delay_ms = (
             self.latest_payload_queue_delay_ms
         )
         if self.timed_profile_payload_clock_offset_s is not None:
-            self.timed_profile_peak_payload_time = payload_time_at_wall(
-                fitted_peak_wall,
-                self.timed_profile_payload_clock_offset_s,
+            self.timed_profile_peak_payload_time = (
+                None
+                if paper_delay_path
+                else payload_time_at_wall(
+                    fitted_peak_wall,
+                    self.timed_profile_payload_clock_offset_s,
+                )
             )
             self.timed_profile_start_payload_time = payload_time_at_wall(
                 start_wall,
@@ -3082,6 +3972,71 @@ class AdaptivePaperTdfPlayer(Node):
         self.timed_profile_request_wall = time.monotonic()
         self.timed_profile_future = self.timed_profile_cli.call_async(request)
         self.phase = 'arm_profile'
+
+    def _arm_coupling_id_profile(self, now: float) -> None:
+        """Atomically arm a bounded, return-to-anchor coupling-ID doublet."""
+        if not self.timed_profile_cli.service_is_ready():
+            raise NonzeroIcNotReady(
+                '/gantry/execute_timed_profile is not available')
+        if self.latest_cart_q_mm is None:
+            raise NonzeroIcNotReady('current cart position is unavailable')
+
+        anchor_mm = float(self.latest_cart_q_mm)
+        peak_mm = anchor_mm + self.direction * self.args.target_distance_mm
+        low_mm = self.args.workspace_min_mm + self.args.workspace_margin_mm
+        high_mm = self.args.workspace_max_mm - self.args.workspace_margin_mm
+        predicted_low_mm = min(anchor_mm, peak_mm)
+        predicted_high_mm = max(anchor_mm, peak_mm)
+        if predicted_low_mm < low_mm or predicted_high_mm > high_mm:
+            raise ValueError(
+                'coupling-ID doublet leaves the configured workspace: '
+                f'predicted=[{predicted_low_mm:.1f}, {predicted_high_mm:.1f}]mm, '
+                f'allowed=[{low_mm:.1f}, {high_mm:.1f}]mm')
+
+        events = coupling_id_doublet_events(
+            self.direction,
+            self.vmax_abs_mm_s,
+            self.tf,
+        )
+        start_wall = float(now) + self.args.timed_profile_lead_s
+        lead_s = start_wall - time.monotonic()
+        if lead_s < 0.10:
+            raise NonzeroIcNotReady(
+                f'controller-timed start lead shrank to {lead_s:.3f}s')
+        start_ros_ns = self.get_clock().now().nanoseconds + int(lead_s * 1.0e9)
+        request = ExecuteTimedProfile.Request()
+        request.start_time.sec = int(start_ros_ns // 1_000_000_000)
+        request.start_time.nanosec = int(start_ros_ns % 1_000_000_000)
+        request.time_s = [float(event[0]) for event in events]
+        if self.args.axis == 'x':
+            request.vx_mm_s = [float(event[1]) for event in events]
+            request.vy_mm_s = [0.0] * len(events)
+        else:
+            request.vx_mm_s = [0.0] * len(events)
+            request.vy_mm_s = [float(event[1]) for event in events]
+
+        self.timed_profile_start_wall = start_wall
+        self.timed_profile_peak_wall = None
+        self.timed_profile_delay_advances_ms = None
+        self.timed_profile_payload_clock_offset_s = self.payload_clock_offset_s
+        self.timed_profile_arm_payload_queue_delay_ms = (
+            self.latest_payload_queue_delay_ms)
+        self.timed_profile_start_payload_time = (
+            None
+            if self.payload_clock_offset_s is None
+            else payload_time_at_wall(start_wall, self.payload_clock_offset_s)
+        )
+        self.timed_profile_peak_payload_time = None
+        self.timed_profile_request_wall = time.monotonic()
+        self.timed_profile_future = self.timed_profile_cli.call_async(request)
+        self.phase = 'arm_profile'
+        self.get_logger().info(
+            'Submitted controller-timed coupling-ID doublet: '
+            + ', '.join(
+                f't={event_time:.3f}s v={velocity:+.1f}mm/s'
+                for event_time, velocity in events)
+            + f'; predicted excursion=[{predicted_low_mm:.1f}, '
+            f'{predicted_high_mm:.1f}]mm')
 
     def _poll_controller_timed_profile(self) -> bool:
         future = self.timed_profile_future
@@ -3114,65 +4069,194 @@ class AdaptivePaperTdfPlayer(Node):
         self.controller_timed_profile_active = True
         self.phase = 'armed_profile'
         self.get_logger().info(
-            'Controller accepted the nonzero-IC schedule; holding zero until '
-            'the actuator-compensated profile start epoch')
+            'Controller accepted the '
+            + (
+                'coupling-ID doublet'
+                if self.args.profile == 'coupling-id'
+                else 'nonzero-IC schedule'
+            )
+            + '; holding zero until the controller-owned profile start epoch')
         return True
 
     def _maybe_begin_nonzero_ic_profile(self, now: float) -> bool:
-        """Start at the first live state with a forward-only valid solution."""
+        """Start when the selected NZIC state and schedule are safe to arm."""
         if self.args.excite and self.phase != 'wait_peak':
             return False
+        # The paper-method schedule uses the captured, timestamped t0 state;
+        # the current payload sample only finishes ID and proves telemetry is
+        # fresh. Live-state/robust starts still require a low queue delay.
+        paper_captured_start = (
+            getattr(self.args, 'controller_timed_profile', False)
+            and (
+                getattr(self.args, 'nonzero_ic_adaptive_frequency', False)
+                or is_fixed_model_nzic(self.args)
+            )
+            and not getattr(self.args, 'nonzero_ic_robust', False)
+            and getattr(self, 'nonzero_ic_id_start_wall', None) is not None
+        )
+        queue_delay_ms = getattr(self, 'latest_payload_queue_delay_ms', None)
+        encoder_age_ms = getattr(
+            self, 'latest_payload_encoder_sample_age_ms', None)
+        timestamped_age_ms = effective_payload_sample_age_ms(
+            queue_delay_ms, encoder_age_ms)
         if (
             self.latest_payload_wall is None
             or now - self.latest_payload_wall > self.args.payload_fresh_timeout
         ):
             reason = 'payload state is not fresh'
         elif (
-            getattr(self.args, 'controller_timed_profile', False)
-            and (
-                self.latest_payload_queue_delay_ms is None
-                or self.latest_payload_queue_delay_ms
-                > self.args.nonzero_ic_max_payload_queue_delay_ms
+            (
+                getattr(self.args, 'controller_timed_profile', False)
+                or getattr(
+                    self.args, 'nonzero_ic_direct_state_start', False)
             )
+            and timestamped_age_ms is None
         ):
-            delay_text = (
-                'unavailable'
-                if self.latest_payload_queue_delay_ms is None
-                else f'{self.latest_payload_queue_delay_ms:.2f}ms'
-            )
+            reason = 'payload sample timing is unavailable'
+        elif paper_captured_start and encoder_age_ms is None:
+            reason = 'encoder sample age is unavailable for timestamped t0'
+        elif (
+            paper_captured_start
+            and timestamped_age_ms
+            > 1000.0 * self.args.payload_fresh_timeout
+        ):
             reason = (
-                'payload sample waited in the callback queue: '
-                f'delay={delay_text}, maximum='
+                'timestamped payload sample exceeds the freshness budget: '
+                f'age={timestamped_age_ms:.2f}ms, maximum='
+                f'{1000.0 * self.args.payload_fresh_timeout:.2f}ms'
+            )
+        elif (
+            (
+                getattr(self.args, 'controller_timed_profile', False)
+                or getattr(
+                    self.args, 'nonzero_ic_direct_state_start', False)
+            )
+            and not paper_captured_start
+            and timestamped_age_ms is not None
+            and timestamped_age_ms
+            > self.args.nonzero_ic_max_payload_queue_delay_ms
+        ):
+            reason = (
+                'payload sample waited in the callback queue or encoder: '
+                f'age={timestamped_age_ms:.2f}ms, maximum='
                 f'{self.args.nonzero_ic_max_payload_queue_delay_ms:.2f}ms'
             )
         else:
             try:
+                direct_wait_start = getattr(
+                    self, 'nonzero_ic_direct_state_wait_start_wall', None)
+                direct_wait_elapsed_s = (
+                    None
+                    if direct_wait_start is None
+                    else now - direct_wait_start)
+                direct_min_wait_s = getattr(
+                    self.args, 'nonzero_ic_direct_state_min_wait_s', 0.0)
+                if (
+                    getattr(
+                        self.args, 'nonzero_ic_direct_state_start', False)
+                    and direct_wait_elapsed_s is not None
+                    and direct_wait_elapsed_s < direct_min_wait_s
+                ):
+                    raise NonzeroIcNotReady(
+                        'waiting for direct-state settling delay: '
+                        f'elapsed={direct_wait_elapsed_s:.2f}s, '
+                        f'minimum={direct_min_wait_s:.2f}s')
+                if (
+                    getattr(
+                        self.args, 'nonzero_ic_direct_state_start', False)
+                    and direct_wait_elapsed_s is not None
+                    and direct_wait_elapsed_s
+                    > self.args.nonzero_ic_direct_state_timeout_s
+                ):
+                    raise ValueError(
+                        'measured command-start state was not reached within '
+                        f'{self.args.nonzero_ic_direct_state_timeout_s:.1f}s')
                 if getattr(self.args, 'controller_timed_profile', False):
-                    estimate = self._update_nonzero_ic_frequency_estimate()
                     actuation_lead_s = (
                         1.0e-3 * self.args.timed_profile_actuation_lead_ms
                     )
-                    fitted_peak_wall = self._next_positive_peak_wall(
-                        estimate,
-                        now + self.args.timed_profile_lead_s + actuation_lead_s,
-                    )
+                    if getattr(
+                        self.args, 'nonzero_ic_direct_state_start', False
+                    ):
+                        # Gate on the state projected only through the short
+                        # service lead, then let the controller own every
+                        # staircase edge. This preserves a well-defined IC
+                        # without the old multi-second model propagation.
+                        physical_activation_wall = (
+                            now + self.args.timed_profile_lead_s
+                            + actuation_lead_s)
+                        start_description = (
+                            'short-lead projected live payload state')
+                    elif getattr(self.args, 'nonzero_ic_robust', False):
+                        # The robust project retains its existing future-peak
+                        # behavior and is intentionally separate from this
+                        # paper-method nonrobust revision.
+                        estimate = self._update_nonzero_ic_frequency_estimate()
+                        physical_activation_wall = self._next_positive_peak_wall(
+                            estimate,
+                            now + self.args.timed_profile_lead_s + actuation_lead_s,
+                        )
+                        start_description = 'fitted positive payload peak'
+                    elif is_fixed_model_nzic(self.args):
+                        id_start_wall = getattr(
+                            self, 'nonzero_ic_id_start_wall', None)
+                        if id_start_wall is None:
+                            raise NonzeroIcNotReady(
+                                'fixed-model initial peak is unavailable')
+                        physical_activation_wall = (
+                            id_start_wall
+                            + fixed_model_delay_s(self.args)
+                        )
+                        if (
+                            physical_activation_wall - actuation_lead_s - now
+                            < 0.15
+                        ):
+                            raise ValueError(
+                                'missed fixed-model t0-to-profile '
+                                'deadline; refusing a late controller-timed start')
+                        start_description = (
+                            'known-model prescribed-phase activation')
+                    else:
+                        # Fix activation relative to the ID-start peak, so
+                        # fitting latency does not extend the total wait.
+                        id_start_wall = getattr(
+                            self, 'nonzero_ic_id_start_wall', None)
+                        if id_start_wall is None:
+                            physical_activation_wall = (
+                                now + self.args.timed_profile_lead_s
+                                + actuation_lead_s)
+                        else:
+                            physical_activation_wall = (
+                                id_start_wall + self.args.tau
+                                + self.args.timed_profile_lead_s)
+                        if (id_start_wall is not None
+                                and physical_activation_wall - actuation_lead_s
+                                - now < 0.15):
+                            raise ValueError(
+                                'missed fixed ID-start-to-profile deadline; '
+                                'refusing a late controller-timed start')
+                        start_description = 'paper prescribed-delay activation'
                     self._configure_nonzero_ic_schedule(
-                        state_capture_wall_override=fitted_peak_wall)
+                        state_capture_wall_override=physical_activation_wall)
                     profile_start_wall = actuator_compensated_profile_start(
-                        fitted_peak_wall,
+                        physical_activation_wall,
                         self.args.timed_profile_actuation_lead_ms,
                     )
                     self._arm_controller_timed_profile(
                         profile_start_wall,
-                        fitted_peak_wall,
+                        physical_activation_wall,
                     )
                     self.get_logger().info(
                         'Locked nonzero-IC schedule for controller-owned '
                         f'profile start in {profile_start_wall - now:.3f}s, '
                         f'{self.args.timed_profile_actuation_lead_ms:.1f}ms '
-                        'before the fitted positive payload peak; '
-                        f'payload queue delay='
-                        f'{self.latest_payload_queue_delay_ms:.2f}ms')
+                        f'before the {start_description}; '
+                        f'payload queue delay={queue_delay_ms:.2f}ms'
+                        + (
+                            ' (timestamped t0 path; live-state queue gate '
+                            'not applicable)'
+                            if paper_captured_start else ''
+                        ))
                     return False
                 state_capture_wall = self._configure_nonzero_ic_schedule()
             except NonzeroIcNotReady as exc:
@@ -3199,7 +4283,12 @@ class AdaptivePaperTdfPlayer(Node):
                     'nonzero-IC velocity profile now')
                 return True
 
-        if now - self._last_nonzero_ic_wait_log_wall >= 1.0:
+        reason_kind = reason.split(':', 1)[0]
+        previous_kind = self._last_nonzero_ic_wait_reason.split(':', 1)[0]
+        if (
+            reason_kind != previous_kind
+            or now - self._last_nonzero_ic_wait_log_wall >= 1.0
+        ):
             self._last_nonzero_ic_wait_reason = reason
             self._last_nonzero_ic_wait_log_wall = now
             self.get_logger().info(
@@ -3602,11 +4691,11 @@ class AdaptivePaperTdfPlayer(Node):
             self.latest_stream_dt_ms = 1000.0 * max(0.0, now - self._last_stream_wall)
         self._last_stream_wall = now
         if (
-            self.args.profile == 'nonzero-ic'
+            self.args.profile in ('nonzero-ic', 'coupling-id')
             and self.motion_started
             and not self.aborted
             and self.phase in (
-                'excite', 'id_hold', 'wait_peak', 'arm_profile',
+                'excite', 'wait_id_peak', 'id_hold', 'wait_peak', 'arm_profile',
                 'armed_profile', 'maneuver')
         ):
             safety_reason = self._runtime_safety_reason(now)
@@ -3620,12 +4709,21 @@ class AdaptivePaperTdfPlayer(Node):
                 )
                 return
         if self.wall_start is None:
-            if not (self.args.profile == 'nonzero-ic' and self.motion_started):
+            if not (
+                self.args.profile in ('nonzero-ic', 'coupling-id')
+                and self.motion_started
+            ):
                 self._publish_stream(0.0, 0.0)
                 return
 
             if self.phase == 'excite':
                 self._run_excite_phase(now)
+                return
+
+            if self.phase == 'wait_id_peak':
+                self._publish_stream(0.0, 0.0)
+                self._log_row(-(now - self.run_start_wall), 0.0, 0.0)
+                self._maybe_capture_nonzero_ic_id_start(now)
                 return
 
             if self.phase == 'id_hold':
@@ -3634,9 +4732,9 @@ class AdaptivePaperTdfPlayer(Node):
                 if now - self.id_hold_start_wall >= self.args.tau:
                     self.phase = 'wait_peak'
                     self.get_logger().info(
-                        f'Free-swing ID hold complete ({self.args.tau:.1f}s); '
-                        'waiting for a zero-velocity swing peak to start the '
-                        'shaped maneuver')
+                        f'Fixed free-swing ID window complete '
+                        f'({self.args.tau:.1f}s from t0); solving with the '
+                        'ID-start state and scheduling the shaped maneuver')
                 return
 
             if self.phase == 'arm_profile':
@@ -3651,7 +4749,7 @@ class AdaptivePaperTdfPlayer(Node):
                         0.0, reason=f'Cannot arm controller timing safely: {exc}')
                 return
 
-            # phase == 'wait_peak' (also the entry phase without --excite)
+            # phase == 'wait_peak': ID is complete; solve and arm without a second peak
             self._publish_stream(0.0, 0.0)
             # Keep the CSV continuous while the trolley is stationary and the
             # payload phase is being monitored.  Previously this branch
@@ -3676,6 +4774,16 @@ class AdaptivePaperTdfPlayer(Node):
             return
         if self.phase == 'armed_profile':
             self.phase = 'maneuver'
+
+        if (
+            self.args.profile == 'coupling-id'
+            and self.start_cart_q_mm is not None
+            and self.latest_cart_q_mm is not None
+        ):
+            self.coupling_id_peak_excursion_mm = max(
+                self.coupling_id_peak_excursion_mm,
+                abs(self.latest_cart_q_mm - self.start_cart_q_mm),
+            )
 
         move_t = now - self.wall_start
         if getattr(self, 'excite_only_complete', False):
@@ -4036,6 +5144,15 @@ class AdaptivePaperTdfPlayer(Node):
                 else 0.0
             )
 
+        if self.args.profile == 'coupling-id':
+            if move_t < 0.0:
+                return 0.0
+            if move_t < self.tf:
+                return self.direction * self.vmax_abs_mm_s
+            if move_t < 2.0 * self.tf:
+                return -self.direction * self.vmax_abs_mm_s
+            return 0.0
+
         sched = self.schedule
         if sched is None:
             return self.initial_velocity_mm_s
@@ -4117,6 +5234,13 @@ class AdaptivePaperTdfPlayer(Node):
     def _end_time(self) -> float:
         if self.args.profile == 'pulse':
             return self.args.pulse_pre_delay_s + self.tf
+        if self.args.profile == 'coupling-id':
+            return 2.0 * self.tf
+        if (
+            self.args.profile == 'nonzero-ic'
+            and self.nonzero_ic_profile_events is not None
+        ):
+            return float(self.nonzero_ic_profile_events[-1][0])
         if self.args.profile in ('zv', 'nonzero-ic'):
             T = self.args.fallback_t if self.schedule is None else self.schedule.T
             return self.tf + T
@@ -4192,6 +5316,8 @@ class AdaptivePaperTdfPlayer(Node):
             status = 'Bounded excitation-only trial complete'
         elif self.args.profile == 'pulse':
             status = 'Pulse baseline move complete'
+        elif self.args.profile == 'coupling-id':
+            status = 'Controller-timed coupling-ID doublet complete'
         else:
             status = 'Paper TDF move aborted' if self.aborted else 'Paper TDF move complete'
         excite_text = ''
@@ -4209,6 +5335,16 @@ class AdaptivePaperTdfPlayer(Node):
                 else self.latest_cart_q_mm - self.excite_start_cart_q_mm
             )
             travel_text = f'excitation anchor return error={anchor_error:+.2f} mm'
+        elif self.args.profile == 'coupling-id':
+            anchor_error = (
+                float('nan')
+                if self.latest_cart_q_mm is None or self.start_cart_q_mm is None
+                else self.latest_cart_q_mm - self.start_cart_q_mm
+            )
+            travel_text = (
+                f'peak excursion={self.coupling_id_peak_excursion_mm:.1f}mm '
+                f'(requested {self.args.target_distance_mm:.1f}mm), '
+                f'anchor return error={anchor_error:+.2f}mm')
         else:
             travel_text = (
                 f'travel: target={self.args.target_distance_mm:.1f} mm '
@@ -4298,7 +5434,17 @@ class AdaptivePaperTdfPlayer(Node):
         candidate = self.identifier.latest_candidate
         sched = self.schedule
         robust = self.nonzero_ic_robust_solution
-        source = 'pulse' if self.args.profile == 'pulse' else ('' if sched is None else sched.source)
+        five_switch = self.nonzero_ic_five_switch_solution
+        three_segment = self.nonzero_ic_three_segment_solution
+        source = (
+            'pulse'
+            if self.args.profile == 'pulse'
+            else (
+                'coupling_id_doublet'
+                if self.args.profile == 'coupling-id'
+                else ('' if sched is None else sched.source)
+            )
+        )
         cart_sample = self.latest_cart_state_sample or self.latest_gantry_state_sample
         state_age_ms = (
             ''
@@ -4462,6 +5608,34 @@ class AdaptivePaperTdfPlayer(Node):
                 else robust.baseline_worst_case_residual_fraction
             ),
             '' if robust is None else robust.optimizer_iterations,
+            int(five_switch is not None),
+            (
+                '' if five_switch is None else ';'.join(
+                    f'{value:.12g}' for value in five_switch.impulse_times_s)
+            ),
+            (
+                '' if five_switch is None else ';'.join(
+                    f'{value:.12g}' for value in five_switch.amplitudes)
+            ),
+            '' if five_switch is None else five_switch.minimum_gain,
+            '' if five_switch is None else five_switch.maximum_gain,
+            (
+                '' if five_switch is None
+                else five_switch.derivative_condition_error
+            ),
+            int(three_segment is not None),
+            (
+                '' if three_segment is None
+                else three_segment.segment_duration_s
+            ),
+            (
+                '' if three_segment is None else ';'.join(
+                    f'{value:.12g}' for value in three_segment.velocities_mm_s)
+            ),
+            (
+                '' if three_segment is None else ';'.join(
+                    f'{value:.12g}' for value in three_segment.event_positions_mm)
+            ),
             (
                 ''
                 if self.args.profile != 'nonzero-ic'
@@ -4575,6 +5749,39 @@ class AdaptivePaperTdfPlayer(Node):
                 if self.nonzero_ic_initial_payload_velocity_mm_s is None
                 else self.nonzero_ic_initial_payload_velocity_mm_s
             ),
+            (
+                '' if self.nonzero_ic_id_start_wall is None
+                else self.nonzero_ic_id_start_wall
+            ),
+            (
+                '' if self.nonzero_ic_id_start_payload_time is None
+                else self.nonzero_ic_id_start_payload_time
+            ),
+            (
+                '' if self.nonzero_ic_id_start_measured_swing_mm is None
+                else self.nonzero_ic_id_start_measured_swing_mm
+            ),
+            (
+                ''
+                if self.nonzero_ic_id_start_measured_payload_velocity_mm_s is None
+                else self.nonzero_ic_id_start_measured_payload_velocity_mm_s
+            ),
+            (
+                '' if self.nonzero_ic_id_start_fit_swing_mm is None
+                else self.nonzero_ic_id_start_fit_swing_mm
+            ),
+            (
+                '' if self.nonzero_ic_id_start_fit_velocity_mm_s is None
+                else self.nonzero_ic_id_start_fit_velocity_mm_s
+            ),
+            (
+                '' if self.nonzero_ic_id_start_peak_confirmation_delay_ms is None
+                else self.nonzero_ic_id_start_peak_confirmation_delay_ms
+            ),
+            (
+                '' if self.nonzero_ic_initial_delay_s is None
+                else self.nonzero_ic_initial_delay_s
+            ),
             '' if nonzero_fit is None else nonzero_fit.amplitude_mm,
             '' if nonzero_fit is None else nonzero_fit.rmse_mm,
             '' if nonzero_fit is None else nonzero_fit.normalized_rmse,
@@ -4658,6 +5865,7 @@ def parse_args():
         choices=[
             'adaptive',
             'pulse',
+            'coupling-id',
             'colleague-moving',
             'colleague-velocity-exact',
             'colleague-paper-closed',
@@ -4674,7 +5882,9 @@ def parse_args():
         default=0.0,
         help=(
             'For --profile pulse: hold STREAM at zero for this duration after '
-            'MOTION_START before applying the velocity step.'
+            'MOTION_START before applying the velocity step. For '
+            '--profile coupling-id: stand-clear delay before enabling TRAJ '
+            'and arming the controller-timed doublet.'
         ),
     )
     parser.add_argument('--a0', type=float, default=0.5)
@@ -5048,6 +6258,147 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        '--nonzero-ic-three-segment-reversal',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'Use a custom exact three-segment equal-duration velocity '
+            'schedule. The live positive payload peak supplies x0 with v0=0; '
+            'a bounded middle reversal is permitted (default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-five-switch',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use the exact fixed-phase five-switch closed form "
+            'instead of the two-switch or optimized robust NZIC method. The '
+            'five pulse phases are 0, pi/2, pi, 3pi/2, and 2pi (default: '
+            'disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-two-switch-professor',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use the professor's exact nonrobust two-switch closed form as "
+            'two shifted rectangular pulses. Unlike the legacy monotonic '
+            'staircase, this permits the second pulse to begin after the '
+            'first pulse ends (default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-five-switch-allow-reversal',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'Allow the exact five-switch solution to command negative '
+            'velocity. Disabled by default; the exact solution is rejected '
+            'unless its cumulative velocity remains in [0, vmax].'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-five-switch-delay-s',
+        type=float,
+        default=0.0,
+        help=(
+            'For fixed-frequency five-switch trials, delay from the captured '
+            'positive excitation peak t0 to physical profile activation. '
+            'The captured state is propagated analytically over this delay; '
+            'no system identification is run (default: 0).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-two-switch-delay-s',
+        type=float,
+        default=0.0,
+        help=(
+            'For fixed-frequency professor two-switch trials, delay from the '
+            'captured positive peak t0 to physical profile activation. The '
+            'captured state is propagated analytically; no system ID is run '
+            '(default: 0).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-state-start',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'For a fixed-frequency professor two- or five-switch experiment, '
+            'skip peak capture and model propagation. Hold the trolley until '
+            'the live direction-normalized payload displacement and velocity '
+            'projected to the selected command-start epoch enter the requested '
+            'window, then solve. With controller timing, the whole staircase '
+            'is loaded atomically after the short service lead (default: '
+            'disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-target-swing-mm',
+        type=float,
+        default=20.0,
+        help='Direction-normalized payload displacement target for direct start.',
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-target-velocity-mm-s',
+        type=float,
+        default=350.0,
+        help='Direction-normalized payload velocity target for direct start.',
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-swing-tolerance-mm',
+        type=float,
+        default=5.0,
+        help='Absolute displacement tolerance for the direct-state gate.',
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-velocity-tolerance-mm-s',
+        type=float,
+        default=25.0,
+        help='Absolute velocity tolerance for the direct-state gate.',
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-state-timeout-s',
+        type=float,
+        default=20.0,
+        help='Maximum stationary wait for the requested direct-start state.',
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-state-min-wait-s',
+        type=float,
+        default=0.0,
+        help=(
+            'Minimum stationary settling time after excitation before the '
+            'direct-state gate may arm a profile (default: 0). This can be '
+            'used to let a deliberately high free-swing envelope decay to '
+            'the requested zero-crossing velocity.'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-fit-window-s',
+        type=float,
+        default=0.0,
+        help=(
+            'Fit the direct-start displacement and velocity from this many '
+            'seconds of payload-position history at the known plant '
+            'frequency, instead of using a one-sample encoder derivative. '
+            'Zero retains the raw-velocity compatibility path (default: 0).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-use-target-state',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'After the projected live state passes the direct-state gate, use '
+            'the requested target displacement and velocity exactly as the '
+            'solver IC. Requires controller-timed direct-state execution '
+            '(default: disabled).'
+        ),
+    )
+    parser.add_argument(
         '--nonzero-ic-robust',
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -5099,8 +6450,11 @@ def parse_args():
         default=True,
         help=(
             'For adaptive nonzero-IC, atomically load the solved staircase '
-            'into the gantry controller and start it at a predicted future '
-            'positive peak (default: enabled).'
+            'into the gantry controller. The nonrobust paper method starts '
+            'after the service lead with that delay included in tau; the '
+            'separate robust path retains future-peak scheduling. This must '
+            'remain enabled for --profile '
+            'coupling-id (default: enabled).'
         ),
     )
     parser.add_argument(
@@ -5125,8 +6479,9 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            'Hold zero until the fitted payload is at its positive swing peak '
-            'in the direction of travel (default: enabled).'
+            'Hold zero until the payload reaches the positive swing peak '
+            'that defines the beginning of the identification interval t0 '
+            '(default: enabled).'
         ),
     )
     parser.add_argument(
@@ -5134,20 +6489,19 @@ def parse_args():
         type=float,
         default=10.0,
         help=(
-            'Maximum fitted absolute payload velocity accepted as the swing '
-            'peak (default: 10 mm/s). A tighter value may wait additional '
-            'swing cycles at a 100 Hz command rate. With the controller-timed '
-            'profile this gate applies to the predicted future-peak state; '
-            'nearest measured command/peak states are diagnostic only.'
+            'Maximum absolute payload velocity accepted by robust or '
+            'live-state peak gates (default: 10 mm/s). With --excite, the '
+            'nonrobust paper ID-start peak is detected from encoder position '
+            'instead, so this tolerance does not control that capture.'
         ),
     )
     parser.add_argument(
         '--nonzero-ic-max-payload-queue-delay-ms',
         type=float,
-        default=5.0,
+        default=15.0,
         help=(
             'Maximum publisher-to-callback queue delay accepted while '
-            'arming a controller-timed nonzero-IC profile (default: 5 ms). '
+            'arming a controller-timed nonzero-IC profile (default: 15 ms). '
             'Delay is measured relative to the minimum observed payload '
             'clock offset; stale queued samples are held and retried.'
         ),
@@ -5497,6 +6851,193 @@ def check_args(args) -> bool:
             file=sys.stderr,
         )
         return False
+    if (
+        args.nonzero_ic_three_segment_reversal
+        and args.profile != 'nonzero-ic'
+    ):
+        print(
+            'Refusing: --nonzero-ic-three-segment-reversal only applies to '
+            '--profile nonzero-ic',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.nonzero_ic_five_switch
+        and args.profile != 'nonzero-ic'
+    ):
+        print(
+            'Refusing: --nonzero-ic-five-switch only applies to '
+            '--profile nonzero-ic',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.nonzero_ic_two_switch_professor
+        and args.profile != 'nonzero-ic'
+    ):
+        print(
+            'Refusing: --nonzero-ic-two-switch-professor only applies to '
+            '--profile nonzero-ic',
+            file=sys.stderr,
+        )
+        return False
+    if sum((
+        bool(args.nonzero_ic_three_segment_reversal),
+        bool(args.nonzero_ic_five_switch),
+        bool(args.nonzero_ic_two_switch_professor),
+        bool(args.nonzero_ic_robust),
+    )) > 1:
+        print(
+            'Refusing: three-segment reversal, professor two-switch, exact '
+            'five-switch, and optimized robust NZIC are separate methods; '
+            'select only one',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.nonzero_ic_five_switch_allow_reversal
+        and not args.nonzero_ic_five_switch
+    ):
+        print(
+            'Refusing: --nonzero-ic-five-switch-allow-reversal requires '
+            '--nonzero-ic-five-switch',
+            file=sys.stderr,
+        )
+        return False
+    fixed_five_switch = is_fixed_model_nzic(args)
+    direct_state_start = bool(args.nonzero_ic_direct_state_start)
+    if args.nonzero_ic_three_segment_reversal and direct_state_start:
+        print(
+            'Refusing: three-segment reversal starts from a captured positive '
+            'peak and cannot use --nonzero-ic-direct-state-start',
+            file=sys.stderr,
+        )
+        return False
+    if direct_state_start and not fixed_five_switch:
+        print(
+            'Refusing: --nonzero-ic-direct-state-start requires a fixed-'
+            'frequency --nonzero-ic-five-switch or '
+            '--nonzero-ic-two-switch-professor experiment',
+            file=sys.stderr,
+        )
+        return False
+    if args.nonzero_ic_direct_use_target_state and (
+        not direct_state_start or not args.controller_timed_profile
+    ):
+        print(
+            'Refusing: --nonzero-ic-direct-use-target-state requires '
+            '--nonzero-ic-direct-state-start with '
+            '--controller-timed-profile',
+            file=sys.stderr,
+        )
+        return False
+    direct_gate_values = (
+        args.nonzero_ic_direct_target_swing_mm,
+        args.nonzero_ic_direct_target_velocity_mm_s,
+        args.nonzero_ic_direct_swing_tolerance_mm,
+        args.nonzero_ic_direct_velocity_tolerance_mm_s,
+        args.nonzero_ic_direct_state_timeout_s,
+        args.nonzero_ic_direct_state_min_wait_s,
+        args.nonzero_ic_direct_fit_window_s,
+    )
+    if (
+        not all(math.isfinite(value) for value in direct_gate_values)
+        or args.nonzero_ic_direct_swing_tolerance_mm <= 0.0
+        or args.nonzero_ic_direct_velocity_tolerance_mm_s <= 0.0
+        or args.nonzero_ic_direct_state_timeout_s <= 0.0
+        or args.nonzero_ic_direct_state_min_wait_s < 0.0
+        or args.nonzero_ic_direct_state_min_wait_s
+        >= args.nonzero_ic_direct_state_timeout_s
+        or args.nonzero_ic_direct_fit_window_s < 0.0
+    ):
+        print(
+            'Refusing: direct-state targets must be finite and direct-state '
+            'tolerances/timeout must be positive; minimum wait must be '
+            'nonnegative and shorter than the timeout',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        not math.isfinite(args.nonzero_ic_five_switch_delay_s)
+        or args.nonzero_ic_five_switch_delay_s < 0.0
+        or args.nonzero_ic_five_switch_delay_s > 30.0
+    ):
+        print(
+            'Refusing: --nonzero-ic-five-switch-delay-s must be finite and '
+            'in [0, 30]s',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        not math.isfinite(args.nonzero_ic_two_switch_delay_s)
+        or args.nonzero_ic_two_switch_delay_s < 0.0
+        or args.nonzero_ic_two_switch_delay_s > 30.0
+    ):
+        print(
+            'Refusing: --nonzero-ic-two-switch-delay-s must be finite and '
+            'in [0, 30]s',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.nonzero_ic_five_switch_delay_s > 0.0
+        and not fixed_five_switch
+    ):
+        print(
+            'Refusing: --nonzero-ic-five-switch-delay-s is only used by '
+            '--nonzero-ic-five-switch with '
+            '--no-nonzero-ic-adaptive-frequency',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        args.nonzero_ic_two_switch_delay_s > 0.0
+        and not (
+            args.nonzero_ic_two_switch_professor
+            and not args.nonzero_ic_adaptive_frequency
+        )
+    ):
+        print(
+            'Refusing: --nonzero-ic-two-switch-delay-s is only used by '
+            '--nonzero-ic-two-switch-professor with '
+            '--no-nonzero-ic-adaptive-frequency',
+            file=sys.stderr,
+        )
+        return False
+    selected_fixed_delay_s = (
+        fixed_model_delay_s(args)
+        if fixed_five_switch else 0.0
+    )
+    if fixed_five_switch and direct_state_start and (
+        args.nonzero_ic_omega_rad_s <= 0.0
+        or not args.excite
+        or args.nonzero_ic_start_at_peak
+        or not math.isclose(selected_fixed_delay_s, 0.0, abs_tol=1.0e-12)
+    ):
+        print(
+            'Refusing: direct measured-state NZIC requires a positive '
+            '--nonzero-ic-omega-rad-s, --excite, '
+            '--no-nonzero-ic-start-at-peak, and zero fixed-model '
+            'delay',
+            file=sys.stderr,
+        )
+        return False
+    if fixed_five_switch and not direct_state_start and (
+        args.nonzero_ic_omega_rad_s <= 0.0
+        or not args.controller_timed_profile
+        or not args.excite
+        or not args.nonzero_ic_start_at_peak
+        or selected_fixed_delay_s < 0.5
+    ):
+        print(
+            'Refusing: fixed-frequency exact NZIC execution requires a '
+            'positive --nonzero-ic-omega-rad-s, '
+            '--controller-timed-profile, --excite, '
+            '--nonzero-ic-start-at-peak, and '
+            'matching fixed-model delay >= 0.5s',
+            file=sys.stderr,
+        )
+        return False
     if args.nonzero_ic_robust and args.profile != 'nonzero-ic':
         print(
             'Refusing: --nonzero-ic-robust only applies to '
@@ -5750,9 +7291,25 @@ def check_args(args) -> bool:
         )
         return False
     if (
+        (
+            args.nonzero_ic_three_segment_reversal
+            or
+            args.nonzero_ic_five_switch
+            or args.nonzero_ic_two_switch_professor
+        )
+        and args.timed_profile_delay_compensation
+    ):
+        print(
+            'Refusing: fixed-model NZIC formulations cannot '
+            'be combined with per-knot timed-profile delay compensation',
+            file=sys.stderr,
+        )
+        return False
+    if (
         args.profile == 'nonzero-ic'
         and args.controller_timed_profile
         and not args.nonzero_ic_adaptive_frequency
+        and not fixed_five_switch
     ):
         print(
             'Refusing: --controller-timed-profile requires adaptive frequency/state fitting',
@@ -5898,6 +7455,13 @@ def check_args(args) -> bool:
     if args.residual_window <= 0.0:
         print('Refusing: --residual-window must be positive', file=sys.stderr)
         return False
+    if args.profile == 'coupling-id' and not args.controller_timed_profile:
+        print(
+            'Refusing: --profile coupling-id requires '
+            '--controller-timed-profile',
+            file=sys.stderr,
+        )
+        return False
     if args.target_distance_mm > args.max_travel_mm:
         print(
             f'Refusing: target travel {args.target_distance_mm:.1f} mm > '
@@ -5911,7 +7475,7 @@ def check_args(args) -> bool:
     # zero.  It has no delayed shaper switches, so the T/2T feasibility guards
     # below do not apply; only the general speed, travel, and workspace checks
     # above are required.
-    if args.profile == 'pulse':
+    if args.profile in ('pulse', 'coupling-id'):
         return True
 
     if args.profile in ('robust', 'zv'):

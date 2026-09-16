@@ -37,6 +37,17 @@ from std_msgs.msg import Float64MultiArray
 from std_srvs.srv import Trigger
 
 
+def initial_filtered_measurement(
+    controller: str,
+    swing_mm: float,
+    angle_deg: float,
+) -> float:
+    """Return the correctly dimensioned initial value for the swing filter."""
+    if controller in ('phased-pd', 'lqg'):
+        return float(angle_deg)
+    return float(swing_mm)
+
+
 class PayloadStabilizer(Node):
     def __init__(self, args):
         super().__init__('payload_stabilizer')
@@ -287,7 +298,11 @@ class PayloadStabilizer(Node):
             return
         for axis in self.active_axes:
             self.start_cart_mm[axis] = self.latest_cart_mm[axis]
-            self.filtered_swing_mm[axis] = self.latest_swing_mm[axis]
+            self.filtered_swing_mm[axis] = initial_filtered_measurement(
+                self.args.controller,
+                self.latest_swing_mm[axis],
+                self.latest_angle_deg[axis],
+            )
             self.filtered_vel_mm_s[axis] = 0.0
             self.filter_time[axis] = self.latest_payload_time
         # Build the controller before going live. The prior iterative Riccati
@@ -298,8 +313,8 @@ class PayloadStabilizer(Node):
         self.start_wall = time.monotonic()
         # _preflight_ready() has just accepted this measurement. Latch its
         # freshness at activation so a control-timer callback in the same ROS
-        # spin cycle cannot reject the same sample before the next 100 Hz
-        # encoder message arrives. The normal watchdog still aborts after the
+        # spin cycle cannot reject the same sample before the next encoder
+        # message arrives. The normal watchdog still aborts after the
         # configured timeout if that next message never arrives.
         self.latest_payload_wall = self.start_wall
         self._last_cmd_mm_s = {'x': 0.0, 'y': 0.0}
@@ -396,7 +411,7 @@ class PayloadStabilizer(Node):
             cmd, status = self._lqg_command(filt, vel, cart_offset, cart_offset_mag)
         else:
             cmd, status = self._phased_pd_command(filt, vel, cart_offset, cart_offset_mag)
-        cmd = self._slew_limit_command(cmd, now)
+        cmd, status = self._apply_command_safety_and_slew(cmd, status, now)
         if self.args.controller == 'lqg':
             # The observer must use the constrained command actually sent to
             # the motor, not its pre-saturation request.
@@ -634,6 +649,26 @@ class PayloadStabilizer(Node):
         self._last_control_wall = now
         return out
 
+    def _apply_command_safety_and_slew(
+        self,
+        cmd: dict[str, float],
+        status: str,
+        now: float,
+    ) -> tuple[dict[str, float], str]:
+        if status != 'cart_offset_hold':
+            return self._slew_limit_command(cmd, now), status
+
+        # This is a positional safety boundary, not an ordinary control
+        # transition. Slewing a saturated velocity down to zero adds the full
+        # braking distance beyond the configured limit (about 5.6 mm at the
+        # default 45 mm/s and 180 mm/s^2). Issue zero immediately; the motor
+        # drive still applies its own bounded deceleration.
+        stopped = {'x': 0.0, 'y': 0.0}
+        for axis in self.active_axes:
+            self._last_cmd_mm_s[axis] = 0.0
+        self._last_control_wall = now
+        return stopped, 'cart_offset_hard_stop'
+
     def _cart_offset_mm(self) -> dict[str, float]:
         out = {'x': 0.0, 'y': 0.0}
         for axis in self.active_axes:
@@ -813,7 +848,15 @@ def parse_args():
               'legacy-pd preserves the previous displacement controller.'),
     )
     p.add_argument('--payload-topic', default='/payload/pose_e_rel')
-    p.add_argument('--rate-hz', type=float, default=100.0)
+    p.add_argument(
+        '--rate-hz',
+        type=float,
+        default=200.0,
+        help=(
+            'Payload/control sample rate used by the discrete LQG model and '
+            'sample-count gates (default: 200 Hz).'
+        ),
+    )
     p.add_argument('--timeout-s', type=float, default=10.0)
     p.add_argument(
         '--start-delay-s',
