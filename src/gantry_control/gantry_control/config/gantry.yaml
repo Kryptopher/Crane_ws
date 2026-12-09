@@ -9,7 +9,9 @@ gantry_controller:
     # teknic_homing = Motion.Homing.Initiate (requires ClearView HOME_TO_SWITCH setup)
     homing_mode: sensor_inputs
     auto_home_before_run: true
-    homing_timeout_s: 30.0
+    # Whole homing sequence (validate, X seek, then Y seek). At the 0.10 m/s mission speed a
+    # seek from the far side takes ~12 s per axis; 90 s also covers 0.05 m/s with margin.
+    homing_timeout_s: 90.0
     homing_sequential: true
     # Homing seek speed is derived from mission_move_vel_ms in code.
     # Legacy params below are retained for compatibility and ignored.

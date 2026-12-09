@@ -52,7 +52,7 @@ class CraneDashboardServer(Node):
         self.declare_parameter('workspace_m', 1.00)
         self.declare_parameter('move_timeout_s', 180.0)
         self.declare_parameter('position_tolerance_m', 0.008)
-        self.declare_parameter('homing_timeout_s', 45.0)
+        self.declare_parameter('homing_timeout_s', 120.0)  # must exceed the controller's 90 s
         self.declare_parameter('stack_pose_publish_hz', 100.0)
         self.declare_parameter('csv_dir', '/home/sanjay/crane_ws/csv')
         self.declare_parameter('csv_log_dir', '~/payload_logs')
