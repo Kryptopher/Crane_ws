@@ -23,7 +23,10 @@ crane_ws: `ic_cart_node.py`, `config/ic_cart.yaml`, its CMakeLists entry, `missi
 The Teensy setup is retired too: `~/teensy_ws`, `~/teensy_projects` and the Arduino Teensy package were deleted on
 2026-12-09; the Jetson udev rules `00-teensy.rules` and `99-stepper-arduino.rules` still need `sudo rm`.
 
-Firmware sources are in `ops/wall_tracker/firmware/`.
+Firmware: the encoder Mega runs `Receiver_Mega_Encoders.ino` (500000 baud), which is the colleague's (Sean's) project,
+kept on the Jetson in `~/sean_ws/imu_rf_deploy_20260908/IMU_RF_Updated/` and not part of crane_ws. The Nano sketches in
+`ops/wall_tracker/firmware/` are older. Everything else on the Jetson outside crane_ws stays there and is ported
+only if a task needs it.
 
 ## Jetson system files that are not in git
 
