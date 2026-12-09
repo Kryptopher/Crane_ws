@@ -12,6 +12,7 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
+    extras_require={'test': ['pytest']},
     maintainer='Sanjay',
     maintainer_email='sanjay@lsu.edu',
     description='OAK-D payload vision and GPIO encoders',

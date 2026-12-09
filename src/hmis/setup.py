@@ -21,7 +21,7 @@ setup(
     maintainer_email='sanjay@lsu.edu',
     description='Human-Machine Input Shaping for low-sway manual gantry control',
     license='MIT',
-    tests_require=['pytest'],
+    extras_require={'test': ['pytest']},
     entry_points={
         'console_scripts': [
             'hmis_node = hmis.hmis_node:main',
