@@ -2712,6 +2712,8 @@ int GantryController::read_encoders(bool with_estop)
       (motor_velocity_read_counter_ % motor_velocity_read_every_n_) == 0;
     motor_velocity_read_counter_++;
 
+    // Per-transaction times in parallel mode (the time points below are sequential).
+    double par_read_ms[4] = {-1.0, -1.0, -1.0, -1.0};
     int32_t raw_a = 0;
     int32_t raw_b = 0;
     double vel_a_rpm = 0.0;
@@ -2747,15 +2749,12 @@ int GantryController::read_encoders(bool with_estop)
       motor_io_runner_->run(
         [&] {job(0, node_a_, raw_a, vel_a_rpm, pos_a_ms, vel_a_ms);},
         [&] {job(1, node_b_, raw_b, vel_b_rpm, pos_b_ms, vel_b_ms);});
-      // Synthesize the sequential time points so the diagnostics keep their meaning.
-      auto ms_to = [](double ms) {
-          return std::chrono::duration_cast<clk::duration>(
-            std::chrono::duration<double, std::milli>(ms));
-        };
-      t1 = t0 + ms_to(pos_a_ms);
-      t2 = t1 + ms_to(pos_b_ms);
-      t3 = t2 + ms_to(vel_a_ms);
       t4 = clk::now();
+      t1 = t2 = t3 = t4;
+      par_read_ms[0] = pos_a_ms;
+      par_read_ms[1] = pos_b_ms;
+      par_read_ms[2] = vel_a_ms;
+      par_read_ms[3] = vel_b_ms;
     } else {
       // Read raw encoder counts
       raw_a = static_cast<int32_t>(node_a_->Motion.PosnMeasured.Value());
@@ -2839,6 +2838,13 @@ int GantryController::read_encoders(bool with_estop)
       ? std::chrono::duration<double, std::milli>(t4 - t3).count()
       : 0.0;
     last_read_math_ms_ = std::chrono::duration<double, std::milli>(t5 - t4).count();
+    if (par_read_ms[0] >= 0.0) {
+      // Overlapped reads: report each transaction's own duration.
+      last_pos_a_read_ms_ = par_read_ms[0];
+      last_pos_b_read_ms_ = par_read_ms[1];
+      last_vel_a_read_ms_ = read_motor_velocity ? par_read_ms[2] : 0.0;
+      last_vel_b_read_ms_ = read_motor_velocity ? par_read_ms[3] : 0.0;
+    }
     encoder_read_stamp_s_ = now().seconds();
 
   } catch (...) {
