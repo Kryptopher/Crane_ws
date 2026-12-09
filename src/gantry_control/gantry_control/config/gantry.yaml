@@ -4,6 +4,14 @@ gantry_controller:
   ros__parameters:
     # SC4-HUB serial network rate. Teknic SC-HUB docs list 115200 and 230400.
     teknic_baud_rate: 230400
+    # SC4-HUB timing options (ops/sc4_bench/RESULTS.md). Defaults = the paper setup.
+    # 460800 and 921600 work on our drives but are above Teknic's documented range.
+    # Commands in flight on the port (0 = sFoundation default 3; 6 helps parallel I/O).
+    teknic_cmd_queue_limit: 0
+    # Overlap motor A and motor B transactions on two threads.
+    parallel_motor_io: false
+    # Control loop rate. Drives retire at most ~330 velocity moves/s; keep <= 250.
+    control_rate_hz: 100.0
 
     # Homing: sensor_inputs = read SC4 0A/1B, seek back then left (no ClearView homing save)
     # teknic_homing = Motion.Homing.Initiate (requires ClearView HOME_TO_SWITCH setup)

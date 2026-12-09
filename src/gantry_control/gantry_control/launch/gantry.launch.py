@@ -122,6 +122,9 @@ def generate_launch_description():
         DeclareLaunchArgument('stack_pose_publish_hz', default_value='100.0'),
         DeclareLaunchArgument('stack_pose_sync_adaptive', default_value='false'),
         DeclareLaunchArgument('teknic_baud_rate', default_value='230400'),
+        DeclareLaunchArgument('teknic_cmd_queue_limit', default_value='0'),
+        DeclareLaunchArgument('parallel_motor_io', default_value='false'),
+        DeclareLaunchArgument('control_rate_hz', default_value='100.0'),
         DeclareLaunchArgument('cart_velocity_source', default_value='measured'),
         DeclareLaunchArgument('motor_velocity_read_every_n', default_value='2'),
         DeclareLaunchArgument('position_velocity_alpha', default_value='0.25'),
@@ -171,6 +174,18 @@ def generate_launch_description():
                     'teknic_baud_rate': ParameterValue(
                         LaunchConfiguration('teknic_baud_rate'),
                         value_type=int,
+                    ),
+                    'teknic_cmd_queue_limit': ParameterValue(
+                        LaunchConfiguration('teknic_cmd_queue_limit'),
+                        value_type=int,
+                    ),
+                    'parallel_motor_io': ParameterValue(
+                        LaunchConfiguration('parallel_motor_io'),
+                        value_type=bool,
+                    ),
+                    'control_rate_hz': ParameterValue(
+                        LaunchConfiguration('control_rate_hz'),
+                        value_type=float,
                     ),
                     'cart_velocity_source': LaunchConfiguration('cart_velocity_source'),
                     'motor_velocity_read_every_n': ParameterValue(

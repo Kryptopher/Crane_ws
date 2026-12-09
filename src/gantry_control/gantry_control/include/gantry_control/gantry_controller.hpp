@@ -25,6 +25,8 @@
 #include "pubCpmAdvAPI.h"
 #include "pubMotion.h"
 
+#include "gantry_control/pair_runner.hpp"
+
 // Custom messages/services (generated)
 #include "gantry_control/msg/gantry_state.hpp"
 #include "gantry_control/msg/traj_cmd.hpp"
@@ -132,6 +134,8 @@ private:
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr read_timing_pub_;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr traj_latency_pub_;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr home_sensors_pub_;
+  /** Velocity-write results: move buffers free, MV_FULL and other write errors. */
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr motor_cmd_status_pub_;
 
   // Subscribers
   rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joy_sub_;
@@ -211,7 +215,8 @@ private:
   bool home_left_sensor_active();
   bool home_back_sensor_active();
   bool hardware_estop_sensor_active();
-  void monitor_hardware_estop();
+  /** pre_read: -1 = read the input now; 0/1 = already read this cycle (inactive/active). */
+  void monitor_hardware_estop(int pre_read = -1);
   bool home_sensors_both_active_debounced();
   void reset_home_input_debounce();
   void fail_homing(const std::string & reason);
@@ -254,13 +259,17 @@ private:
   void clear_emergency_stop();
 
   // Read encoder states into local variables
-  void read_encoders();
+  /** with_estop: also read the hardware E-stop input inside its node's job and return it
+   *  (-1 if not read, 0 inactive, 1 active or read failed). Only used with parallel I/O. */
+  int read_encoders(bool with_estop = false);
 
   // FK cart pose before homing_cart_bias (for homing zero)
   void forward_cartesian_unbiased(double & x_m, double & y_m);
 
   // Synchronized velocity command (both motors start simultaneously)
   void send_velocity_synced(double vel_a_rpm, double vel_b_rpm);
+  /** Record one velocity write result (err = cnErrCode, bufs = move buffers free). */
+  void record_velocity_write(char motor, int err, long bufs);
 
   // Synchronized position command (both motors start simultaneously)
   void send_position_synced(int32_t pos_a_counts, int32_t pos_b_counts);
@@ -311,6 +320,13 @@ private:
   sFnd::INode * node_a_;   // Motor A
   sFnd::INode * node_b_;   // Motor B
   int teknic_baud_rate_;
+  /** sFoundation commands in flight on the port (0 = library default, 3). */
+  int teknic_cmd_queue_limit_ = 0;
+  /** Control loop rate (Hz). */
+  double control_rate_hz_ = 100.0;
+  /** Overlap motor A and motor B hub transactions on two threads. */
+  bool parallel_motor_io_ = false;
+  std::unique_ptr<PairRunner> motor_io_runner_;
 
   // ──────────────────────────────────────────────────────────────────────────
   // System state (protected by mutex for service callbacks)
@@ -489,6 +505,15 @@ private:
   double last_vel_b_read_ms_;
   double last_read_math_ms_;
   uint32_t error_count_;
+  // Velocity-write results (iscForkMoveVelQueued return code and buffers free)
+  int last_bufs_a_ = -1;
+  int last_bufs_b_ = -1;
+  int min_bufs_a_ = 99;     // since the last motor_cmd_status publish
+  int min_bufs_b_ = 99;
+  uint64_t velocity_writes_ = 0;
+  uint64_t mv_full_errors_ = 0;
+  uint64_t other_write_errors_ = 0;
+  uint32_t last_write_error_code_ = 0;
   double stack_pose_publish_hz_;
   bool stack_pose_sync_adaptive_;
   double measured_state_rate_hz_;

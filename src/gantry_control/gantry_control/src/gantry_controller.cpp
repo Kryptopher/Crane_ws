@@ -3,6 +3,8 @@
 #include <memory>
 #include <string>
 #include "gantry_control/gantry_controller.hpp"
+#include "pubIscAPI.h"
+#include "lnkAccessAPI.h"
 #include <functional>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
@@ -102,6 +104,8 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
     "/gantry/traj_latency", 10);
   home_sensors_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
     "/gantry/home_sensors", 10);
+  motor_cmd_status_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
+    "/gantry/motor_cmd_status", 10);
 
   // ── Subscribers ──
   joy_sub_ = create_subscription<sensor_msgs::msg::Joy>(
@@ -150,12 +154,44 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
   // selected while opening the Teknic port.
   declare_parameter("teknic_baud_rate", 230400);
   teknic_baud_rate_ = static_cast<int>(get_parameter("teknic_baud_rate").as_int());
-  if (teknic_baud_rate_ != MN_BAUD_12X && teknic_baud_rate_ != MN_BAUD_24X) {
+  if (teknic_baud_rate_ != MN_BAUD_12X && teknic_baud_rate_ != MN_BAUD_24X &&
+    teknic_baud_rate_ != MN_BAUD_48X && teknic_baud_rate_ != MN_BAUD_96X)
+  {
     RCLCPP_WARN(
       get_logger(),
-      "Unsupported SC4-HUB baud rate %d; using 115200. Supported test values: 115200, 230400.",
+      "Unsupported SC4-HUB baud rate %d; using 115200. Valid: 115200, 230400, 460800, 921600.",
       teknic_baud_rate_);
     teknic_baud_rate_ = MN_BAUD_12X;
+  }
+  if (teknic_baud_rate_ > MN_BAUD_24X) {
+    // Measured on the lab PC (ops/sc4_bench/RESULTS.md): the nodes accept 460800 and
+    // 921600, but Teknic documents the SC-HUB only up to 230400.
+    RCLCPP_WARN(
+      get_logger(),
+      "SC4-HUB baud %d is above Teknic's documented 230400 (bench-tested only)",
+      teknic_baud_rate_);
+  }
+  // Commands in flight on the port. The library default is 3; overlapped motor
+  // I/O (parallel_motor_io) gains more with 6. 0 keeps the default.
+  declare_parameter("teknic_cmd_queue_limit", 0);
+  teknic_cmd_queue_limit_ = std::clamp(
+    static_cast<int>(get_parameter("teknic_cmd_queue_limit").as_int()), 0, 14);
+  // Overlap motor A and motor B transactions (positions, velocities, E-stop
+  // input, velocity writes) on two threads.
+  declare_parameter("parallel_motor_io", false);
+  parallel_motor_io_ = get_parameter("parallel_motor_io").as_bool();
+  // Control loop rate. Each velocity write takes a move buffer in the drive, and
+  // the drives retire at most about 330 per second, so stay well below that.
+  declare_parameter("control_rate_hz", 100.0);
+  control_rate_hz_ = get_parameter("control_rate_hz").as_double();
+  if (!(control_rate_hz_ >= 20.0 && control_rate_hz_ <= 300.0)) {
+    RCLCPP_WARN(get_logger(), "control_rate_hz %.1f out of range 20-300; using 100",
+      control_rate_hz_);
+    control_rate_hz_ = 100.0;
+  }
+  if (parallel_motor_io_) {
+    // Created here so the worker inherits this thread's scheduling (chrt -f 50).
+    motor_io_runner_ = std::make_unique<PairRunner>();
   }
 
   // ── Initialize hardware ──
@@ -374,7 +410,19 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
 
   // ── Timers ──
   // 100 Hz control loop (jog, homing, mission)
-  control_timer_ = create_wall_timer(10ms, std::bind(&GantryController::control_loop, this));
+  control_timer_ = create_wall_timer(
+    std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::duration<double>(1.0 / control_rate_hz_)),
+    std::bind(&GantryController::control_loop, this));
+  RCLCPP_INFO(
+    get_logger(),
+    "Control loop %.1f Hz; motor I/O %s; SC4 commands in flight %s; baud %d; "
+    "homing debounce %.1f ms, E-stop debounce %.1f ms",
+    control_rate_hz_, parallel_motor_io_ ? "parallel (A || B)" : "sequential",
+    teknic_cmd_queue_limit_ > 0 ? std::to_string(teknic_cmd_queue_limit_).c_str() : "default (3)",
+    teknic_baud_rate_,
+    1000.0 * homing_input_debounce_ticks_ / control_rate_hz_,
+    1000.0 * hardware_estop_debounce_ticks_ / control_rate_hz_);
   // 10 Hz home-sensor diagnostics for wiring/polarity verification
   home_sensors_timer_ = create_wall_timer(
     100ms, std::bind(&GantryController::publish_home_sensors, this));
@@ -450,10 +498,18 @@ void GantryController::control_loop()
   // Check the physical E-stop before encoder reads, workspace checks, or any
   // operating-mode command. An active-low/open circuit immediately issues
   // NodeStop to both axes and latches estop_active_.
-  monitor_hardware_estop();
   auto t0 = std::chrono::steady_clock::now();
-  // ── Read motor encoders first (PosnMeasured) for state + TRAJ PLAYBACK log ──
-  read_encoders();
+  if (parallel_motor_io_ && hardware_estop_enable_) {
+    // The E-stop input is read inside its node's job, overlapped with the
+    // encoder reads, and acted on here before any workspace check or command.
+    const int estop_pre = read_encoders(true);
+    monitor_hardware_estop(estop_pre < 0 ? 1 : estop_pre);
+  } else {
+    monitor_hardware_estop();
+    t0 = std::chrono::steady_clock::now();
+    // ── Read motor encoders first (PosnMeasured) for state + TRAJ PLAYBACK log ──
+    read_encoders();
+  }
   auto t1 = std::chrono::steady_clock::now();
   last_read_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
   if (motors_enabled_ && workspace_limit_enable_) {
@@ -542,6 +598,29 @@ void GantryController::publish_state()
     static_cast<double>(error_count_),
   };
   read_timing_pub_->publish(timing_msg);
+
+  auto cmd_status = std_msgs::msg::Float64MultiArray();
+  cmd_status.layout.dim.resize(1);
+  cmd_status.layout.dim[0].label =
+    "bufs_free_a,bufs_free_b,min_bufs_free_a,min_bufs_free_b,velocity_writes,"
+    "mv_full_errors,other_write_errors,last_error_code,control_rate_hz,parallel_motor_io";
+  cmd_status.layout.dim[0].size = 10;
+  cmd_status.layout.dim[0].stride = 10;
+  cmd_status.data = {
+    static_cast<double>(last_bufs_a_),
+    static_cast<double>(last_bufs_b_),
+    static_cast<double>(min_bufs_a_ > 16 ? -1 : min_bufs_a_),
+    static_cast<double>(min_bufs_b_ > 16 ? -1 : min_bufs_b_),
+    static_cast<double>(velocity_writes_),
+    static_cast<double>(mv_full_errors_),
+    static_cast<double>(other_write_errors_),
+    static_cast<double>(last_write_error_code_),
+    control_rate_hz_,
+    parallel_motor_io_ ? 1.0 : 0.0,
+  };
+  motor_cmd_status_pub_->publish(cmd_status);
+  min_bufs_a_ = 99;  // minimum since the last publish
+  min_bufs_b_ = 99;
 
   // One synchronized diagnostic record for command transport, controller
   // application, motor-write completion, and encoder feedback.  ROS time is
@@ -1481,7 +1560,7 @@ bool GantryController::hardware_estop_sensor_active()
     hardware_estop_node_, hardware_estop_input_b_, hardware_estop_active_high_);
 }
 
-void GantryController::monitor_hardware_estop()
+void GantryController::monitor_hardware_estop(int pre_read)
 {
   if (!hardware_estop_enable_) {
     hardware_estop_input_active_ = false;
@@ -1490,12 +1569,16 @@ void GantryController::monitor_hardware_estop()
   }
 
   bool active = true;  // Fail safe if the SC4 input cannot be read.
-  try {
-    active = hardware_estop_sensor_active();
-  } catch (...) {
-    RCLCPP_ERROR_THROTTLE(
-      get_logger(), *get_clock(), 1000,
-      "Physical E-stop input read failed; treating it as active");
+  if (pre_read >= 0) {
+    active = pre_read != 0;
+  } else {
+    try {
+      active = hardware_estop_sensor_active();
+    } catch (...) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Physical E-stop input read failed; treating it as active");
+    }
   }
 
   const bool was_active = hardware_estop_input_active_;
@@ -2431,6 +2514,14 @@ bool GantryController::init_hardware()
     RCLCPP_INFO(
       get_logger(), "Found SC4-HUB on %s; opening at %d baud",
       comHubPorts[0].c_str(), teknic_baud_rate_);
+    if (teknic_cmd_queue_limit_ > 0) {
+      // Must be set before the port opens (otherwise the network is restarted).
+      const cnErrCode qerr = infcSetCmdQueueLimit(0, teknic_cmd_queue_limit_);
+      if (qerr != MN_OK) {
+        RCLCPP_WARN(get_logger(), "infcSetCmdQueueLimit(%d) failed: 0x%08x; using default",
+          teknic_cmd_queue_limit_, static_cast<uint32_t>(qerr));
+      }
+    }
     sys_mgr_->ComHubPort(
       0, comHubPorts[0].c_str(), static_cast<netRates>(teknic_baud_rate_));
     sys_mgr_->PortsOpen(1);
@@ -2610,16 +2701,77 @@ void GantryController::forward_cartesian_unbiased(double & x_m, double & y_m)
   forward_kinematics(motor_a_pos_rad_, motor_b_pos_rad_, x_m, y_m);
 }
 
-void GantryController::read_encoders()
+int GantryController::read_encoders(bool with_estop)
 {
+  int estop_pre = -1;
   try {
     const auto t0 = std::chrono::steady_clock::now();
 
-    // Read raw encoder counts
-    int32_t raw_a = static_cast<int32_t>(node_a_->Motion.PosnMeasured.Value());
-    const auto t1 = std::chrono::steady_clock::now();
-    int32_t raw_b = static_cast<int32_t>(node_b_->Motion.PosnMeasured.Value());
-    const auto t2 = std::chrono::steady_clock::now();
+    const bool read_motor_velocity =
+      motor_velocity_read_every_n_ <= 1 ||
+      (motor_velocity_read_counter_ % motor_velocity_read_every_n_) == 0;
+    motor_velocity_read_counter_++;
+
+    int32_t raw_a = 0;
+    int32_t raw_b = 0;
+    double vel_a_rpm = 0.0;
+    double vel_b_rpm = 0.0;
+    auto t1 = t0;
+    auto t2 = t0;
+    auto t3 = t0;
+    auto t4 = t0;
+    if (motor_io_runner_) {
+      // One job per motor, overlapped on the SC4 network. The E-stop input is
+      // read first in its node's job so it is never later than today.
+      using clk = std::chrono::steady_clock;
+      double pos_a_ms = 0.0, pos_b_ms = 0.0, vel_a_ms = 0.0, vel_b_ms = 0.0;
+      auto job = [&](size_t idx, sFnd::INode * node, int32_t & raw, double & vel_rpm,
+          double & pos_ms, double & vel_ms) {
+          if (with_estop && idx == hardware_estop_node_) {
+            try {
+              estop_pre = hardware_estop_sensor_active() ? 1 : 0;
+            } catch (...) {
+              estop_pre = 1;  // fail safe
+            }
+          }
+          const auto a0 = clk::now();
+          raw = static_cast<int32_t>(node->Motion.PosnMeasured.Value());
+          const auto a1 = clk::now();
+          if (read_motor_velocity) {
+            vel_rpm = node->Motion.VelMeasured.Value();
+          }
+          const auto a2 = clk::now();
+          pos_ms = std::chrono::duration<double, std::milli>(a1 - a0).count();
+          vel_ms = std::chrono::duration<double, std::milli>(a2 - a1).count();
+        };
+      motor_io_runner_->run(
+        [&] {job(0, node_a_, raw_a, vel_a_rpm, pos_a_ms, vel_a_ms);},
+        [&] {job(1, node_b_, raw_b, vel_b_rpm, pos_b_ms, vel_b_ms);});
+      // Synthesize the sequential time points so the diagnostics keep their meaning.
+      auto ms_to = [](double ms) {
+          return std::chrono::duration_cast<clk::duration>(
+            std::chrono::duration<double, std::milli>(ms));
+        };
+      t1 = t0 + ms_to(pos_a_ms);
+      t2 = t1 + ms_to(pos_b_ms);
+      t3 = t2 + ms_to(vel_a_ms);
+      t4 = clk::now();
+    } else {
+      // Read raw encoder counts
+      raw_a = static_cast<int32_t>(node_a_->Motion.PosnMeasured.Value());
+      t1 = std::chrono::steady_clock::now();
+      raw_b = static_cast<int32_t>(node_b_->Motion.PosnMeasured.Value());
+      t2 = std::chrono::steady_clock::now();
+      t3 = t2;
+      t4 = t2;
+      if (read_motor_velocity) {
+        // Each Value() call is an SC4-HUB transaction, so we allow sparse polling.
+        vel_a_rpm = node_a_->Motion.VelMeasured.Value();
+        t3 = std::chrono::steady_clock::now();
+        vel_b_rpm = node_b_->Motion.VelMeasured.Value();
+        t4 = std::chrono::steady_clock::now();
+      }
+    }
 
     // Apply home offsets
     int32_t pos_a = raw_a - home_offset_a_;
@@ -2629,20 +2781,8 @@ void GantryController::read_encoders()
     motor_a_pos_rad_ = (pos_a / COUNTS_PER_REV) * 2.0 * M_PI;
     motor_b_pos_rad_ = (pos_b / COUNTS_PER_REV) * 2.0 * M_PI;
 
-    const bool read_motor_velocity =
-      motor_velocity_read_every_n_ <= 1 ||
-      (motor_velocity_read_counter_ % motor_velocity_read_every_n_) == 0;
-    motor_velocity_read_counter_++;
-
-    auto t3 = t2;
-    auto t4 = t2;
     if (read_motor_velocity) {
-      // Read velocities (RPM → rad/s). These are useful diagnostics, but each
-      // Value() call is an SC4-HUB transaction, so we allow sparse polling.
-      double vel_a_rpm = node_a_->Motion.VelMeasured.Value();
-      t3 = std::chrono::steady_clock::now();
-      double vel_b_rpm = node_b_->Motion.VelMeasured.Value();
-      t4 = std::chrono::steady_clock::now();
+      // Velocities RPM → rad/s
       motor_a_vel_rads_ = vel_a_rpm * 2.0 * M_PI / 60.0;
       motor_b_vel_rads_ = vel_b_rpm * 2.0 * M_PI / 60.0;
       forward_velocity(
@@ -2704,6 +2844,7 @@ void GantryController::read_encoders()
   } catch (...) {
     error_count_++;
   }
+  return estop_pre;
 }
 
 // ============================================================================
@@ -2837,16 +2978,67 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
     vel_a_rpm = std::clamp(vel_a_rpm, -MAX_MOTOR_RPM, MAX_MOTOR_RPM);
     vel_b_rpm = std::clamp(vel_b_rpm, -MAX_MOTOR_RPM, MAX_MOTOR_RPM);
 
-    // Low-level immediate velocity — raw, no motor ramping
     double vel_a_cps = vel_a_rpm * COUNTS_PER_REV / 60.0;
     double vel_b_cps = vel_b_rpm * COUNTS_PER_REV / 60.0;
+    // This is the exact command the earlier cpmForkMoveVelEx(..., MG_MOVE_VEL_IMMEDIATE)
+    // call sent: sFoundation's cpmForkMoveVelEx ignores its style argument and
+    // sends a regular velocity move (MG_MOVE_VEL_STYLE) through
+    // iscForkMoveVelQueued. Calling that directly keeps the return code and the
+    // number of move buffers left (16 per drive), which were discarded before.
     mgVelStyle style;
-    style.styleCode = MG_MOVE_VEL_IMMEDIATE;
-    cpmForkMoveVelEx(node_a_->Info.Ex.Addr(), vel_a_cps, 0, style);
-    cpmForkMoveVelEx(node_b_->Info.Ex.Addr(), vel_b_cps, 0, style);
+    style.styleCode = MG_MOVE_VEL_STYLE;
+    const multiaddr addr_a = node_a_->Info.Ex.Addr();
+    const multiaddr addr_b = node_b_->Info.Ex.Addr();
+    nodelong bufs_a = -1;
+    nodelong bufs_b = -1;
+    cnErrCode err_a = MN_OK;
+    cnErrCode err_b = MN_OK;
+    if (motor_io_runner_) {
+      motor_io_runner_->run(
+        [&] {err_a = iscForkMoveVelQueued(addr_a, vel_a_cps, 0, style, &bufs_a);},
+        [&] {err_b = iscForkMoveVelQueued(addr_b, vel_b_cps, 0, style, &bufs_b);});
+    } else {
+      err_a = iscForkMoveVelQueued(addr_a, vel_a_cps, 0, style, &bufs_a);
+      err_b = iscForkMoveVelQueued(addr_b, vel_b_cps, 0, style, &bufs_b);
+    }
+    record_velocity_write('A', err_a, bufs_a);
+    record_velocity_write('B', err_b, bufs_b);
 
   } catch (...) {
     error_count_++;
+  }
+}
+
+void GantryController::record_velocity_write(char motor, int err, long bufs)
+{
+  velocity_writes_++;
+  int & last = (motor == 'A') ? last_bufs_a_ : last_bufs_b_;
+  int & low = (motor == 'A') ? min_bufs_a_ : min_bufs_b_;
+  if (err == MN_OK) {
+    last = static_cast<int>(bufs);
+    low = std::min(low, last);
+    if (last <= 4) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Motor %c move buffer nearly full: %d of 16 free (commands are queueing)", motor, last);
+    }
+    return;
+  }
+  error_count_++;
+  last_write_error_code_ = static_cast<uint32_t>(err);
+  if (static_cast<uint32_t>(err) == static_cast<uint32_t>(MN_ERR_CMD_MV_FULL)) {
+    mv_full_errors_++;
+    last = 0;
+    low = 0;
+    RCLCPP_ERROR_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "Motor %c move buffer FULL: velocity command dropped (%lu so far)",
+      motor, static_cast<unsigned long>(mv_full_errors_));
+  } else {
+    other_write_errors_++;
+    RCLCPP_ERROR_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "Motor %c velocity write failed: 0x%08x", motor, static_cast<uint32_t>(err));
   }
 }
 
