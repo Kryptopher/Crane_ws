@@ -957,25 +957,7 @@ void GantryController::set_mode_callback(
 
   // Stop current motion before switching
   if (motors_enabled_ && !estop_active_) {
-    if (move_in_progress_) {
-      // A MISSION position move is still running in the drives. A velocity
-      // command would only queue behind it (16-move buffer): the next mode's
-      // commands fill the buffer, get dropped (MN_ERR_CMD_MV_FULL) and the
-      // queued ones run late. NodeStop flushes the queue and ramps to zero at
-      // the move's deceleration limit (set before restore_motor_limits).
-      try {
-        node_a_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
-        node_b_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
-      } catch (...) {
-        error_count_++;
-      }
-      RCLCPP_WARN(
-        get_logger(),
-        "Mode change to %s during a MISSION move: stopped it and flushed the drive move queues",
-        mode_str.c_str());
-    } else {
-      send_velocity_synced(0.0, 0.0);
-    }
+    send_velocity_synced(0.0, 0.0);
     restore_motor_limits();
   }
   move_in_progress_ = false;
