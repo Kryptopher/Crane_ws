@@ -37,7 +37,7 @@ from std_msgs.msg import Empty, Float64, Float64MultiArray, String
 from std_srvs.srv import Trigger
 
 from gantry_control.msg import GantryState
-from gantry_control.srv import IcCartMove, MoveTo, SetMode
+from gantry_control.srv import MoveTo, SetMode
 from payload_perception_msgs.msg import PayloadState
 
 
@@ -100,8 +100,6 @@ class CraneDashboardServer(Node):
         self._pose_e_last_rx: float = 0.0
         self._pose_e_rel_last_rx: float = 0.0
         self._camera_last_rx: float = 0.0
-        self.ic_cart: Optional[Dict[str, float]] = None
-        self._ic_cart_last_rx: float = 0.0
         self._gantry_stale_s: float = 30.0
         self._gantry_loop_rate_hz: float = 0.0
         self._gantry_rx_times: deque = deque(maxlen=120)
@@ -137,10 +135,6 @@ class CraneDashboardServer(Node):
             qos_profile_sensor_data,
             callback_group=self._cb)
         self.create_subscription(
-            Float64MultiArray, '/ic_cart/state', self._on_ic_cart_state,
-            qos_profile_sensor_data,
-            callback_group=self._cb)
-        self.create_subscription(
             PayloadState, '/payload/state', self._on_payload_state,
             qos_profile_sensor_data,
             callback_group=self._cb)
@@ -168,14 +162,6 @@ class CraneDashboardServer(Node):
             SetParameters, '/gantry_controller/set_parameters')
         self._gantry_get_params_cli = self.create_client(
             GetParameters, '/gantry_controller/get_parameters')
-        self._ic_cart_move_cli = self.create_client(
-            IcCartMove, '/ic_cart/move_to')
-        self._ic_cart_cal_cli = self.create_client(
-            Trigger, '/ic_cart/calibrate_origin')
-        self._ic_cart_stop_cli = self.create_client(Trigger, '/ic_cart/stop')
-        self._ic_cart_enable_cli = self.create_client(Trigger, '/ic_cart/enable')
-        self._ic_cart_disable_cli = self.create_client(
-            Trigger, '/ic_cart/disable')
         self._reset_vision_pub = self.create_publisher(
             Empty, '/payload/reset_origin', 10)
         self._exp_start_pub = self.create_publisher(
@@ -425,19 +411,6 @@ class CraneDashboardServer(Node):
                 self.pose_e['pitch_count'] = float(msg.data[3])
                 self.pose_e['roll_count'] = float(msg.data[4])
 
-    def _on_ic_cart_state(self, msg: Float64MultiArray) -> None:
-        if len(msg.data) < 5:
-            return
-        with self._gantry_lock:
-            self._ic_cart_last_rx = time.monotonic()
-            self.ic_cart = {
-                'step_pos_mm': float(msg.data[1]),
-                'enc_pos_mm': float(msg.data[2]),
-                'target_mm': float(msg.data[3]),
-                'moving': bool(msg.data[4] >= 0.5),
-                'stale': bool(msg.data[6] >= 0.5) if len(msg.data) >= 7 else False,
-            }
-
     def _reset_drift_stats(self) -> None:
         """Restart drift statistics — called on camera calibration and homing."""
         with self._gantry_lock:
@@ -622,8 +595,6 @@ class CraneDashboardServer(Node):
             stack_sync_last_rx = self._stack_sync_last_rx
             drift = dict(self._drift) if self._drift else None
             drift_history = list(self._drift_history)
-            ic_cart = dict(self.ic_cart) if self.ic_cart else None
-            ic_cart_last_rx = self._ic_cart_last_rx
         with self._media_lock:
             camera_last_rx = self._camera_last_rx
             camera_frame_id = int(getattr(self, '_camera_frame_id', 0))
@@ -727,10 +698,6 @@ class CraneDashboardServer(Node):
             'pose_e_rel_hz': round(pose_e_rel_hz, 1),
             'camera_live': camera_live,
             'camera_frame_id': camera_frame_id,
-            'ic_cart': ic_cart,
-            'ic_cart_live': (
-                ic_cart_last_rx > 0.0 and (now - ic_cart_last_rx) < 2.0
-            ),
             'goto_status': dict(self._goto_status),
             'stack_pose_publish_hz': target_hz,
             'stack_sync_hz': round(stack_sync_hz, 1) if sync_live else None,
@@ -755,26 +722,6 @@ class CraneDashboardServer(Node):
             return False, 'Service call timeout'
         if not future.done() or future.result() is None:
             return False, 'Service call failed'
-        r = future.result()
-        return bool(r.success), str(r.message)
-
-    def _call_ic_cart_move(
-        self,
-        position_mm: float,
-        velocity_mm_s: float,
-        timeout: float = 5.0,
-    ) -> tuple[bool, str]:
-        client = self._ic_cart_move_cli
-        if not client.wait_for_service(timeout_sec=2.0):
-            return False, 'IC cart node not running'
-        req = IcCartMove.Request()
-        req.position_mm = float(position_mm)
-        req.velocity_mm_s = float(velocity_mm_s)
-        future = client.call_async(req)
-        if not self._wait_future(future, timeout):
-            return False, 'IC cart move timeout'
-        if not future.done() or future.result() is None:
-            return False, 'IC cart move failed'
         r = future.result()
         return bool(r.success), str(r.message)
 
@@ -1149,19 +1096,6 @@ class CraneDashboardServer(Node):
             ok, msg = self._call_trigger(self._encoder_reset_cli)
             if ok:
                 msg = 'Encoder origin reset'
-        elif name == 'ic_cart_calibrate':
-            ok, msg = self._call_trigger(self._ic_cart_cal_cli)
-        elif name == 'ic_cart_move':
-            ok, msg = self._call_ic_cart_move(
-                float(data.get('position_mm', 0.0)),
-                float(data.get('velocity_mm_s', 0.0)),
-            )
-        elif name == 'ic_cart_stop':
-            ok, msg = self._call_trigger(self._ic_cart_stop_cli)
-        elif name == 'ic_cart_enable':
-            ok, msg = self._call_trigger(self._ic_cart_enable_cli)
-        elif name == 'ic_cart_disable':
-            ok, msg = self._call_trigger(self._ic_cart_disable_cli)
         else:
             return {'status': 'error', 'message': f'Unknown action: {name}'}
         return {'status': 'ok' if ok else 'error', 'message': msg}

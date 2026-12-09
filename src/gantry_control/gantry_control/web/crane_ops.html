@@ -181,23 +181,6 @@
     .enc-cell .unit { font-size: 10px; color: var(--text-dim); margin-left: 2px; }
     .enc-cell.span2 { grid-column: span 2; }
 
-    #icCartGrid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1px;
-      background: var(--border);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      margin-bottom: 4px;
-    }
-
-    #railIcCart {
-      flex: 0 0 auto;
-      border-top: 1px solid var(--border);
-      overflow-y: auto;
-      max-height: 320px;
-    }
-
     .enc-note {
       font-size: 9px;
       color: var(--text-dim);
@@ -1185,48 +1168,6 @@
           <div id="chartWrap">
             <canvas id="chartC"></canvas>
           </div>
-        </div>
-      </div>
-
-      <div id="railIcCart" class="rail-pane">
-        <div class="rail-title">Initial-condition cart <span class="resize-hint">/ic_cart/state</span></div>
-
-        <div id="icCartGrid">
-          <div class="enc-cell">
-            <div class="label">Position</div>
-            <div class="value green" id="icCartPos">—</div>
-          </div>
-          <div class="enc-cell">
-            <div class="label">State</div>
-            <div class="value dim" id="icCartState">Offline</div>
-          </div>
-          <div class="enc-cell">
-            <div class="label">Encoder</div>
-            <div class="value" id="icCartEnc">—</div>
-          </div>
-          <div class="enc-cell">
-            <div class="label">Target</div>
-            <div class="value" id="icCartTarget">—</div>
-          </div>
-        </div>
-
-        <button type="button" id="btnIcCartCal" onclick="icCartCalibrate()">Calibrate origin (zero here)</button>
-        <div id="icCartCalStatus" style="font-size:11px;color:#7a7a85;min-height:14px"></div>
-
-        <div class="params-row">
-          <div class="param-group">
-            <label>Target X (mm)</label>
-            <input id="icCartTgt" type="number" step="1" value="0" min="-1000" max="1000">
-          </div>
-          <div class="param-group">
-            <label>Velocity (mm/s)</label>
-            <input id="icCartVel" type="number" step="1" value="15" min="1" max="60">
-          </div>
-        </div>
-        <button type="button" class="primary" id="btnIcCartMove" onclick="icCartMove()">Move to position</button>
-        <div class="btn-row btn-row-2" style="margin-top:8px">
-          <button type="button" class="danger" onclick="apiAction('ic_cart_stop')">Stop</button>
-          <button type="button" onclick="apiAction('ic_cart_disable')">Release motor</button>
         </div>
       </div>
     </div>
@@ -2776,73 +2717,6 @@ async function _calRefAction(action, btnId) {
 function calCameraRef()  { _calRefAction('cal_camera_ref',  'btnCalCamRef'); }
 function calEncoderRef() { _calRefAction('cal_encoder_ref', 'btnCalEncRef'); }
 
-async function _icCartAction(action, body, btnId) {
-  const btn = document.getElementById(btnId);
-  const st = document.getElementById('icCartCalStatus');
-  if (btn) btn.disabled = true;
-  st.textContent = 'Working…';
-  st.style.color = '#7a7a85';
-  try {
-    const res = await apiPost('/action/' + action, body);
-    st.style.color = res.status === 'ok' ? '#46c46a' : '#e05252';
-    st.textContent = res.message || (res.status === 'ok' ? 'Done' : 'Failed');
-  } catch (e) {
-    st.style.color = '#e05252';
-    st.textContent = 'Request failed';
-  } finally {
-    if (btn) btn.disabled = false;
-    setTimeout(() => { st.textContent = ''; st.style.color = '#7a7a85'; }, 4000);
-  }
-}
-
-function icCartCalibrate() {
-  _icCartAction('ic_cart_calibrate', {}, 'btnIcCartCal');
-}
-
-function icCartMove() {
-  const pos = parseFloat(document.getElementById('icCartTgt').value);
-  const vel = parseFloat(document.getElementById('icCartVel').value);
-  if (!isFinite(pos)) {
-    const st = document.getElementById('icCartCalStatus');
-    st.style.color = '#e05252';
-    st.textContent = 'Enter a target position in mm';
-    return;
-  }
-  _icCartAction(
-    'ic_cart_move',
-    { position_mm: pos, velocity_mm_s: isFinite(vel) ? vel : 0 },
-    'btnIcCartMove');
-}
-
-function applyIcCartSample(ic, live) {
-  const posEl = document.getElementById('icCartPos');
-  const encEl = document.getElementById('icCartEnc');
-  const tgtEl = document.getElementById('icCartTarget');
-  const stEl = document.getElementById('icCartState');
-  if (!posEl) return;
-  if (!ic || !live) {
-    posEl.textContent = '—';
-    encEl.textContent = '—';
-    tgtEl.textContent = '—';
-    stEl.textContent = 'Offline';
-    stEl.style.color = '#6a6a72';
-    return;
-  }
-  posEl.textContent = ic.step_pos_mm.toFixed(2) + ' mm';
-  encEl.textContent = ic.enc_pos_mm.toFixed(2) + ' mm';
-  tgtEl.textContent = ic.target_mm.toFixed(2) + ' mm';
-  if (ic.stale) {
-    stEl.textContent = 'No serial data';
-    stEl.style.color = '#e05252';
-  } else if (ic.moving) {
-    stEl.textContent = 'Moving';
-    stEl.style.color = '#e0a052';
-  } else {
-    stEl.textContent = 'Idle';
-    stEl.style.color = '#46c46a';
-  }
-}
-
 async function startExperiment() {
   await apiPost('/action/experiment_start', {});
 }
@@ -2992,7 +2866,6 @@ async function poll() {
         s.payload_live !== false, s.payload_stale_s);
     }
     applyDriftSample(s.camera_drift || null);
-    applyIcCartSample(s.ic_cart || null, s.ic_cart_live === true);
     if (s.experiment) updateExperimentUI(s.experiment);
     if (s.goto_status) {
       applyGotoStatus(s.goto_status);

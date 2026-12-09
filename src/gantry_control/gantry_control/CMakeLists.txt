@@ -23,7 +23,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TrajCmd.msg"
   "srv/SetMode.srv"
   "srv/MoveTo.srv"
-  "srv/IcCartMove.srv"
   "srv/ExecuteTimedProfile.srv"
   DEPENDENCIES std_msgs builtin_interfaces
 )
@@ -102,7 +101,6 @@ install(PROGRAMS
   scripts/plot_adaptive_paper_run.py
   scripts/jog_position_verify.py
   scripts/crane_dashboard_server.py
-  scripts/ic_cart_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

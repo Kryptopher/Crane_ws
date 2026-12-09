@@ -20,6 +20,8 @@ The IC cart is retired (initial conditions now come from swing-up), so it is not
 crane_ws: `ic_cart_node.py`, `config/ic_cart.yaml`, its CMakeLists entry, `mission_planner.launch.py`, the dashboard
 (`crane_dashboard_server.py`, `web/crane_ops.html`), `config/99-crane-arduino-serial.rules`, the IC-cart references in
 `encoder_serial_node.py`, and the firmware in `ops/wall_tracker/firmware/arduino_nano_ic_cart_*`. No IC-cart run data was found.
+Done on pc-port on 2026-12-09 (task 5), including `srv/IcCartMove.srv`, except the firmware: `ops/wall_tracker` is a
+submodule (Kryptopher/Payload_tracking), so the `arduino_nano_ic_cart_*` sketches have to be removed in that repo.
 The Teensy setup is retired too: `~/teensy_ws`, `~/teensy_projects` and the Arduino Teensy package were deleted on
 2026-12-09; the Jetson udev rules `00-teensy.rules` and `99-stepper-arduino.rules` still need `sudo rm`.
 

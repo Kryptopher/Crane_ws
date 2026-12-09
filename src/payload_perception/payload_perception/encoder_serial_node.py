@@ -260,7 +260,7 @@ class EncoderSerialNode(Node):
 
   def _port_speaks_encoder(self, ser, probe_s: float = 1.5) -> bool:
     """Read briefly and check the stream is the encoder protocol, not another
-    Arduino on an identically-named CH340 adapter (e.g. the ic_cart board)."""
+    serial device found by the port scan."""
     try:
       ser.reset_input_buffer()
     except Exception:
@@ -287,7 +287,7 @@ class EncoderSerialNode(Node):
       ordered = []
     for pattern in (
       '/dev/serial/by-id/*', '/dev/serial/by-path/*',
-      '/dev/ttyCH341USB*', '/dev/ttyUSB*', '/dev/ttyACM*',
+      '/dev/ttyUSB*', '/dev/ttyACM*',
     ):
       for path in sorted(glob.glob(pattern)):
         if path not in ordered and os.path.exists(path):

@@ -47,7 +47,6 @@ done
 hdr "Serial devices and drivers"
 lsmod | grep -q xr_usb_serial_common && ok "xr_usb_serial_common loaded" || warn "xr_usb_serial_common not loaded (SC4-Hub needs it; see --build)"
 lsmod | grep -q '^cdc_acm' && ok "cdc_acm loaded" || warn "cdc_acm not loaded"
-lsmod | grep -q '^ch341' && ok "ch341 loaded (CH340 Arduinos)" || warn "ch341 not loaded (normal if no CH340 plugged in)"
 ls /dev/ttyXRUSB* /dev/ttyACM* /dev/ttyUSB* 2>/dev/null | sed 's/^/  dev   /' || true
 ls /dev/ttyXRUSB* >/dev/null 2>&1 && ok "SC4-Hub visible as /dev/ttyXRUSB*" || warn "no /dev/ttyXRUSB* (hub unplugged or driver missing)"
 lsusb 2>/dev/null | grep -iE '2890:|1a86:|2341:|16c0:' | sed 's/^/  usb   /'

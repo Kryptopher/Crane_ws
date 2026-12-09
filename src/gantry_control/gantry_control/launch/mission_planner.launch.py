@@ -2,13 +2,12 @@
 Mission planner stack: gantry + vision + encoders + crane ops dashboard.
 
 Starts the crane stack and serves crane_ops.html on port 8081.
-Camera tracking and the separate initial-condition cart are temporarily
-opt-in to keep the default Mission Planner launch lightweight.
+Camera tracking is temporarily opt-in to keep the default Mission Planner
+launch lightweight.
 
   ros2 launch gantry_control mission_planner.launch.py
   ros2 launch gantry_control mission_planner.launch.py start_phase1_tracker:=true oak_ip:=192.168.0.153
   ros2 launch gantry_control mission_planner.launch.py start_encoder:=false
-  ros2 launch gantry_control mission_planner.launch.py start_ic_cart:=false
   ros2 launch gantry_control mission_planner.launch.py rope_length_m:=0.70
   ros2 launch gantry_control mission_planner.launch.py controller_rt:=true encoder_rt:=true
   ros2 launch gantry_control mission_planner.launch.py start_dashboard:=false
@@ -67,7 +66,6 @@ def generate_launch_description():
     gantry_launch = os.path.join(pkg_share, 'launch', 'gantry.launch.py')
     config_dir = os.path.join(pkg_share, 'config')
     fastdds_no_shm_xml = os.path.join(config_dir, 'fastdds_no_shm.xml')
-    ic_cart_yaml = os.path.join(config_dir, 'ic_cart.yaml')
     mount = _payload_mount_defaults(config_dir)
 
     return LaunchDescription([
@@ -90,8 +88,6 @@ def generate_launch_description():
             default_value=_encoder_rope_length_default(
                 os.path.join(config_dir, 'encoder_serial.yaml'))),
         DeclareLaunchArgument('start_logger', default_value='false'),
-        DeclareLaunchArgument('start_ic_cart', default_value='false'),
-        DeclareLaunchArgument('ic_cart_port', default_value='/dev/ttyCH341USB1'),
         DeclareLaunchArgument('oak_ip', default_value='192.168.0.153'),
         DeclareLaunchArgument('marker_size', default_value='0.10'),
         DeclareLaunchArgument('stream_port', default_value='8092'),
@@ -183,18 +179,6 @@ def generate_launch_description():
                 'gantry_sign_y': LaunchConfiguration('gantry_sign_y'),
                 'gantry_sign_z': LaunchConfiguration('gantry_sign_z'),
             }.items(),
-        ),
-
-        Node(
-            package='gantry_control',
-            executable='ic_cart_node.py',
-            name='ic_cart_node',
-            output='screen',
-            parameters=[
-                ic_cart_yaml,
-                {'serial_port': LaunchConfiguration('ic_cart_port')},
-            ],
-            condition=IfCondition(LaunchConfiguration('start_ic_cart')),
         ),
 
         Node(
