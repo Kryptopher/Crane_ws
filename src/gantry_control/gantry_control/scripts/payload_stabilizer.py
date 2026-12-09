@@ -86,8 +86,8 @@ class PayloadStabilizer(Node):
         self._last_csv_flush_wall = time.monotonic()
         self._lqg: dict[str, dict[str, np.ndarray]] = {}
         # Static encoder offset per axis, removed from every reading once known.
-        # Estimated as the mean over exactly one swing period while the cart is
-        # held still, which cancels the swing at any amplitude and phase.
+        # Estimated while the cart is held still for whole swing period(s), by a
+        # least-squares fit of offset + swing (see _finish_offset_estimate).
         self.angle_offset_deg: dict[str, float] = {'x': 0.0, 'y': 0.0}
         self.swing_offset_mm: dict[str, float] = {'x': 0.0, 'y': 0.0}
         self._offset_samples: deque[tuple[float, float, float, float, float]] = deque()
@@ -320,12 +320,27 @@ class PayloadStabilizer(Node):
             return
         self._activate_control()
 
+    def _other_traj_cmd_publishers(self) -> list[str]:
+        """/traj_cmd publishers other than this node and gantry_controller.
+
+        gantry_controller always publishes on /traj_cmd itself (MOTION_START and
+        TRAJ playback), so it is not a competing command source.
+        """
+        own = (self.get_name(), self.get_namespace())
+        names = []
+        for info in self.get_publishers_info_by_topic('/traj_cmd'):
+            node = (info.node_name, info.node_namespace)
+            if node == own or info.node_name == 'gantry_controller':
+                continue
+            names.append(info.node_namespace.rstrip('/') + '/' + info.node_name)
+        return names
+
     def _offset_window_s(self) -> float:
         omega = math.sqrt(9.80665 / self.args.rope_length_m)
         return self.args.offset_periods * 2.0 * math.pi / omega
 
     def _finish_offset_estimate(self):
-        """Mean of each axis over the last whole swing period(s) = static offset."""
+        """Fit the static offset of each axis over the last whole swing period(s)."""
         self._collect_offset = False
         window = self._offset_window_s()
         samples = [s for s in self._offset_samples if s[0] is not None]
@@ -349,9 +364,9 @@ class PayloadStabilizer(Node):
         omega = math.sqrt(9.80665 / self.args.rope_length_m)
         c, si = np.cos(omega * t), np.sin(omega * t)
         basis = np.column_stack([np.ones_like(t), c, si, t * c, t * si])
-        mean = np.linalg.lstsq(basis, arr, rcond=None)[0][0]
-        self.angle_offset_deg = {'x': float(mean[0]), 'y': float(mean[1])}
-        self.swing_offset_mm = {'x': float(mean[2]), 'y': float(mean[3])}
+        offset = np.linalg.lstsq(basis, arr, rcond=None)[0][0]
+        self.angle_offset_deg = {'x': float(offset[0]), 'y': float(offset[1])}
+        self.swing_offset_mm = {'x': float(offset[2]), 'y': float(offset[3])}
         for axis in ('x', 'y'):
             if self.latest_angle_deg[axis] is not None:
                 self.latest_angle_deg[axis] -= self.angle_offset_deg[axis]
@@ -359,8 +374,8 @@ class PayloadStabilizer(Node):
                 self.latest_swing_mm[axis] -= self.swing_offset_mm[axis]
         self.get_logger().info(
             f'Encoder offset over {span:.2f}s ({len(used)} samples): '
-            f'angle x {mean[0]:+.3f} y {mean[1]:+.3f} deg, '
-            f'swing x {mean[2]:+.2f} y {mean[3]:+.2f} mm (removed)')
+            f'angle x {offset[0]:+.3f} y {offset[1]:+.3f} deg, '
+            f'swing x {offset[2]:+.2f} y {offset[3]:+.2f} mm (removed)')
 
     def _activate_control(self):
         if self.done or self.control_active:
@@ -408,13 +423,13 @@ class PayloadStabilizer(Node):
                 self._last_status_wall = now
                 self.get_logger().info('Waiting for homed gantry state and fresh payload data')
             return
-        others = self.count_publishers('/traj_cmd') - 1
-        if others > 0:
+        others = self._other_traj_cmd_publishers()
+        if others:
             # Do not publish anything: a stop command here would cut into the
             # other node's stream.
             self._abort(
-                f'{others} other node(s) already publish /traj_cmd '
-                '(another stabilizer or player running?); not starting',
+                f'another node already publishes /traj_cmd ({", ".join(others)}; '
+                'a second stabilizer or a player?); not starting',
                 publish_stop=False)
             return
         if not self.args.no_arm:
@@ -1016,9 +1031,10 @@ def parse_args():
     p.add_argument('--rope-length-m', type=float, default=0.90)
     p.add_argument(
         '--angle-offset', choices=('window', 'none'), default='window',
-        help=('window: hold the cart still for --offset-periods swing periods, take '
-              'the mean angle/swing per axis as the encoder offset and remove it '
-              '(stops drift from a slightly offset encoder zero); none: use raw values.'),
+        help=('window: hold the cart still for --offset-periods swing periods, fit '
+              'offset + swing per axis by least squares, and remove the fitted '
+              'offset (stops drift from a slightly offset encoder zero); '
+              'none: use raw values.'),
     )
     p.add_argument('--offset-periods', type=float, default=1.0)
     p.add_argument('--model-zeta', type=float, default=0.02)
