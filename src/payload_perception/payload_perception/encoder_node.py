@@ -134,7 +134,7 @@ class EncoderNode(Node):
     self._interrupt_on_b = bool(self.get_parameter('interrupt_on_b').value)
     self._decode_mode = str(self.get_parameter('decode_mode').value).lower()
     if self._decode_mode not in ('x4', 'x2_a', 'x1_a'):
-      self.get_logger().warn(
+      self.get_logger().warning(
         f'Unsupported decode_mode={self._decode_mode!r}; using x4')
       self._decode_mode = 'x4'
     self._recover_missed_edges = bool(

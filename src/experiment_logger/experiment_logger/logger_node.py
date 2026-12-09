@@ -404,7 +404,7 @@ class LoggerNode(Node):
         self._log_imu = self._imu_active(now)
 
         if not self._log_pose and not self._log_pose_e and not self._log_pose_e_rel:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 'No active pose streams after warmup — still waiting…')
             self._started = now
             return
@@ -463,7 +463,7 @@ class LoggerNode(Node):
             ) if not active
         ]
         if missing:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Not logging (no data during warmup): {", ".join(missing)} — '
                 'these columns are absent for the whole run. Raise warmup_sec '
                 'and restart if that is not intended.')

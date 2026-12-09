@@ -211,7 +211,7 @@ class HybridZvdOptimalJog(Node):
                             self.last_applied_cmd[axis] / 1000.0,
                         )
                     except ValueError as exc:
-                        self.get_logger().warn(f'{axis}-axis observer update rejected: {exc}')
+                        self.get_logger().warning(f'{axis}-axis observer update rejected: {exc}')
 
     def _joy_cb(self, msg: Joy):
         self.last_joy_wall = time.monotonic()
@@ -227,7 +227,7 @@ class HybridZvdOptimalJog(Node):
                         f'Jog mode -> {self.selected_mode.upper()} '
                         '(Button 10)')
                 else:
-                    self.get_logger().warn(
+                    self.get_logger().warning(
                         'Finish or release the current jog before changing Pulse/Hybrid mode')
             self.last_mode_button = pressed
         if len(msg.axes) < 2 or len(msg.buttons) < 6:
@@ -507,7 +507,7 @@ class HybridZvdOptimalJog(Node):
         except (OpenLoopPlanningError, ValueError, RuntimeError) as exc:
             if now - self._last_plan_report_wall >= 1.0:
                 self._last_plan_report_wall = now
-                self.get_logger().warn(f'Forward-only stop plan unavailable: {exc}')
+                self.get_logger().warning(f'Forward-only stop plan unavailable: {exc}')
             return
         except Exception as exc:
             if now - self._last_plan_report_wall >= 1.0:
@@ -673,7 +673,7 @@ class HybridZvdOptimalJog(Node):
         self.rms_window.clear()
         self.phase = 'zv_stop'
         self._invalidate_stop_plans()
-        self.get_logger().warn(
+        self.get_logger().warning(
             f'Optimal stop unavailable ({optimal_reason}); applying ZV release '
             f'tail for {self.zvd_T:.3f}s at {gain:.3f} of release speed'
         )
@@ -886,7 +886,7 @@ class HybridZvdOptimalJog(Node):
         if self.csv_file is not None:
             self.csv_file.flush()
         self._clear_completed_move()
-        self.get_logger().warn(
+        self.get_logger().warning(
             f'Hybrid jog stopped: {reason}. Controller remains armed; '
             'release the stick, then start the next jog when the payload is safe.'
         )

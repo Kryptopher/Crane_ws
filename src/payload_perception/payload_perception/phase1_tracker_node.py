@@ -317,7 +317,7 @@ class Phase1TrackerNode(Node):
 
     def _on_experiment_start(self, _msg: Empty) -> None:
         if self._experiment_active:
-            self.get_logger().warn("Experiment already active — ignoring start")
+            self.get_logger().warning("Experiment already active — ignoring start")
             return
         self._experiment_log.clear()
         self._experiment_gantry_log.clear()
@@ -330,7 +330,7 @@ class Phase1TrackerNode(Node):
 
     def _on_experiment_end(self, _msg: Empty) -> None:
         if not self._experiment_active:
-            self.get_logger().warn("No experiment active — ignoring end")
+            self.get_logger().warning("No experiment active — ignoring end")
             return
         self._experiment_active = False
         n_cam = len(self._experiment_log)
@@ -343,7 +343,7 @@ class Phase1TrackerNode(Node):
     def _on_experiment_stop(self, _msg: Empty) -> None:
         """Stop recording but hold the data until /experiment/save arrives."""
         if not self._experiment_active:
-            self.get_logger().warn("No experiment active — ignoring stop")
+            self.get_logger().warning("No experiment active — ignoring stop")
             return
         self._experiment_active = False
         _webdata.set(experiment="stopped")
@@ -355,7 +355,7 @@ class Phase1TrackerNode(Node):
         if self._experiment_active:
             self._experiment_active = False
         if len(self._experiment_log) < 2:
-            self.get_logger().warn("No experiment data held — ignoring save")
+            self.get_logger().warning("No experiment data held — ignoring save")
             return
         title = msg.data.strip() or None
         _webdata.set(experiment="saved")
@@ -589,7 +589,7 @@ class Phase1TrackerNode(Node):
     def _save_experiment(self, title: Optional[str] = None) -> None:
         n = len(self._experiment_log)
         if n < 2:
-            self.get_logger().warn(f"Only {n} camera samples — not enough to save.")
+            self.get_logger().warning(f"Only {n} camera samples — not enough to save.")
             return
         from phase1_tracker import _save_session_plot
         _save_session_plot(self._experiment_log, self._experiment_gantry_log,

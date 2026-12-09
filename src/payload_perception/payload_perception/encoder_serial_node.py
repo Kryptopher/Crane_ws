@@ -301,7 +301,7 @@ class EncoderSerialNode(Node):
     while time.monotonic() < deadline:
       candidates = self._candidate_ports()
       if not candidates:
-        self.get_logger().warn(
+        self.get_logger().warning(
           f'No serial ports match {self._configured_port}; waiting')
         time.sleep(0.5)
         continue
@@ -315,13 +315,13 @@ class EncoderSerialNode(Node):
         # Reject a wrong-but-openable device (a second CH340 running some other
         # firmware) unless it is the only thing we can try.
         if len(candidates) > 1 and not self._port_speaks_encoder(ser):
-          self.get_logger().warn(
+          self.get_logger().warning(
             f'{port} opened but did not produce encoder-format lines; '
             'trying the next candidate')
           ser.close()
           continue
         if port != self._configured_port:
-          self.get_logger().warn(
+          self.get_logger().warning(
             f'Configured serial port {self._configured_port} unavailable; '
             f'using {port} (verified encoder stream)')
         self._port = port
@@ -370,7 +370,7 @@ class EncoderSerialNode(Node):
         # without silently keeping only the last row in a USB batch.
         raw = self._ser.readline()
       except Exception as exc:
-        self.get_logger().warn(f'Serial read failed: {exc}')
+        self.get_logger().warning(f'Serial read failed: {exc}')
         time.sleep(0.25)
         continue
       if not raw:

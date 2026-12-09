@@ -209,7 +209,7 @@ class HmisNode(Node):
         if status == 'ACTIVE':
             self.get_logger().info(status)
         else:
-            self.get_logger().warn(status)
+            self.get_logger().warning(status)
 
     def destroy_node(self) -> None:
         try:

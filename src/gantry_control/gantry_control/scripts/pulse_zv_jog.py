@@ -210,7 +210,7 @@ class PulseZvJog(Node):
                     f'Jog mode -> {self.selected_mode.upper()} (Button 10)'
                 )
             else:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     'Release the current jog before changing PULSE/ZV mode'
                 )
         self.last_mode_button = mode_button
@@ -287,7 +287,7 @@ class PulseZvJog(Node):
         if active and self.phase == 'idle' and not self.last_stick_active:
             safe, reason = self._zv_start_is_safe()
             if not safe:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f'ZV jog start refused: {reason}; release and try again'
                 )
                 return
@@ -304,7 +304,7 @@ class PulseZvJog(Node):
             self.zv_release_wall = now
             held_s = now - (self.zv_press_wall or now)
             if held_s < self.shaper.impulse_spacing_s:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     'Short ZV jog released before T; the exact filtered '
                     'delayed half-pulse will still occur'
                 )

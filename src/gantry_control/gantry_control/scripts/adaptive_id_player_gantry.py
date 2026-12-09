@@ -381,7 +381,7 @@ class AdaptiveIDPlayer(Node):
         if self.latest_payload_x_mm is not None and self.latest_motion_t is not None:
             self._begin_id(self.latest_motion_t, self.latest_payload_x_mm)
         else:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 'MOTION_START: waiting for first payload sample to start ID')
 
     def _begin_id(self, t_motion: float, x_mm: float):
@@ -403,7 +403,7 @@ class AdaptiveIDPlayer(Node):
             pass
 
         if self.args.dry_run:
-            self.get_logger().warn('Dry run: not publishing /traj_cmd')
+            self.get_logger().warning('Dry run: not publishing /traj_cmd')
             if self.args.start_immediately:
                 self._start_id_immediately()
             return
@@ -415,12 +415,12 @@ class AdaptiveIDPlayer(Node):
 
     def _start_id_immediately(self):
         if self.latest_payload_x_mm is None:
-            self.get_logger().warn('--start-immediately: no payload sample yet')
+            self.get_logger().warning('--start-immediately: no payload sample yet')
             return
         t = self.latest_motion_t if self.latest_motion_t is not None else 0.0
         self.motion_started = True
         self._begin_id(t, self.latest_payload_x_mm)
-        self.get_logger().warn('ID started immediately (debug; not MOTION_START sync)')
+        self.get_logger().warning('ID started immediately (debug; not MOTION_START sync)')
 
     def _arm_traj_mode(self):
         cli = self.create_client(SetMode, '/gantry/set_mode')
@@ -484,7 +484,7 @@ class AdaptiveIDPlayer(Node):
 
     def _payload_float64multiarray_cb(self, msg: Float64MultiArray):
         if len(msg.data) <= self.args.pose_x_index:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Payload array too short for index {self.args.pose_x_index}')
             return
         t_motion = float(msg.data[0]) if len(msg.data) > 0 else None

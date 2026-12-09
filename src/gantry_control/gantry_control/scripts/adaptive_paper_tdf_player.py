@@ -955,7 +955,7 @@ class AdaptivePaperTdfPlayer(Node):
                 self.csv_file.flush()
                 self._generate_run_outputs()
             except Exception as exc:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f'Automatic run output generation failed during shutdown: {exc}')
             self.csv_file.close()
             self.csv_file = None
@@ -1178,7 +1178,7 @@ class AdaptivePaperTdfPlayer(Node):
         plotter = Path(__file__).resolve().with_name(
             'plot_adaptive_paper_run.py')
         if not plotter.exists():
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Automatic plotter is unavailable: {plotter}')
             return
         try:
@@ -1190,7 +1190,7 @@ class AdaptivePaperTdfPlayer(Node):
                 check=False,
             )
         except Exception as exc:
-            self.get_logger().warn(f'Automatic plot generation failed: {exc}')
+            self.get_logger().warning(f'Automatic plot generation failed: {exc}')
             return
         output_text = ' | '.join(
             line.strip()
@@ -1201,7 +1201,7 @@ class AdaptivePaperTdfPlayer(Node):
             self.get_logger().info(
                 f'Automatic run outputs complete: {output_text}')
         else:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Automatic run outputs failed ({result.returncode}): '
                 f'{output_text}')
 
@@ -1271,7 +1271,7 @@ class AdaptivePaperTdfPlayer(Node):
             self.get_logger().info('Press Enable to start TRAJ realtime STREAM')
             return
         if not self.enable_cli.wait_for_service(timeout_sec=2.0):
-            self.get_logger().warn('/gantry/enable unavailable; press Enable manually')
+            self.get_logger().warning('/gantry/enable unavailable; press Enable manually')
             self.start_requested = True
             return
         self.start_requested = True
@@ -1325,7 +1325,7 @@ class AdaptivePaperTdfPlayer(Node):
         try:
             result = future.result()
         except Exception as exc:
-            self.get_logger().warn(f'/gantry/enable failed: {exc}')
+            self.get_logger().warning(f'/gantry/enable failed: {exc}')
             return
         if result is not None:
             self.get_logger().info(f'/gantry/enable: {result.message}')
@@ -1629,7 +1629,7 @@ class AdaptivePaperTdfPlayer(Node):
     def _payload_cb(self, msg: Float64MultiArray):
         index = 3 if self.args.axis == 'x' else 4
         if len(msg.data) <= index:
-            self.get_logger().warn('Encoder relative array too short')
+            self.get_logger().warning('Encoder relative array too short')
             return
         payload_wall = time.monotonic()
 
@@ -1706,7 +1706,7 @@ class AdaptivePaperTdfPlayer(Node):
                 1000.0 * payload_queue_delay_s
             )
             if payload_clock_reset:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     'Payload publisher timestamp reset detected; restarted '
                     'payload-clock calibration')
         else:
@@ -3920,7 +3920,7 @@ class AdaptivePaperTdfPlayer(Node):
             self._publish_stream(0.0, 0.0)
             if now - self._last_excite_wait_log_wall >= 1.0:
                 self._last_excite_wait_log_wall = now
-                self.get_logger().warn(
+                self.get_logger().warning(
                     'Excite: holding zero; waiting for a fresh '
                     f'/payload/pose_e {self.args.axis} angle')
             return
@@ -4594,7 +4594,7 @@ class AdaptivePaperTdfPlayer(Node):
             + ' mm/s')
         if move_t > T and not self._missed_first_switch_warned:
             self._missed_first_switch_warned = True
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Schedule locked after first switch time: move_t={move_t:.3f}s > T={T:.3f}s')
 
     def _lock_colleague_schedule(self, source: str, move_t: float, est: Estimate):
@@ -5027,7 +5027,7 @@ class AdaptivePaperTdfPlayer(Node):
                 self._lock_colleague_schedule(source, move_t, latest)
             elif self.args.allow_fallback:
                 if move_t >= self.args.estimate_deadline:
-                    self.get_logger().warn(
+                    self.get_logger().warning(
                     f'No colleague estimate by deadline; fallback not implemented for {self.args.profile}')
                     self._abort_without_estimate(move_t)
             else:
@@ -5232,7 +5232,7 @@ class AdaptivePaperTdfPlayer(Node):
         search_start = max(self.args.min_id_duration, self.args.is2_stable_after_s)
         usable = [est for est in candidates if search_start <= est.t <= move_t]
         if len(usable) < min_count:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'IS2 stable-window selection found only {len(usable)} usable estimates '
                 f'after {search_start:.3f}s; falling back to median selection')
             return source_base + '_stable_window', None
@@ -5282,7 +5282,7 @@ class AdaptivePaperTdfPlayer(Node):
             end -= step_s
 
         if best is None:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 'IS2 stable-window selection found no window that passed stability gates')
             return source_base + '_stable_window', None
 
@@ -8046,7 +8046,7 @@ def main():
                 meta_path = write_run_meta(node.csv_path, args, env, issues)
                 node.get_logger().info(f'Run metadata: {meta_path}')
             except Exception as exc:
-                node.get_logger().warn(f'Could not write run metadata: {exc}')
+                node.get_logger().warning(f'Could not write run metadata: {exc}')
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)
     except KeyboardInterrupt:

@@ -170,7 +170,7 @@ class AdaptiveStepISPlayer(Node):
             self.get_logger().info('Press Enable to start TRAJ realtime STREAM')
             return
         if not self.enable_cli.wait_for_service(timeout_sec=2.0):
-            self.get_logger().warn('/gantry/enable unavailable; press Enable manually')
+            self.get_logger().warning('/gantry/enable unavailable; press Enable manually')
             self.start_requested = True
             return
         self.start_requested = True
@@ -189,7 +189,7 @@ class AdaptiveStepISPlayer(Node):
         try:
             result = future.result()
         except Exception as exc:
-            self.get_logger().warn(f'/gantry/enable failed: {exc}')
+            self.get_logger().warning(f'/gantry/enable failed: {exc}')
             return
         if result is not None:
             self.get_logger().info(f'/gantry/enable: {result.message}')
@@ -212,7 +212,7 @@ class AdaptiveStepISPlayer(Node):
     def _payload_cb(self, msg: Float64MultiArray):
         index = 3 if self.args.axis == 'x' else 4
         if len(msg.data) <= index:
-            self.get_logger().warn('Encoder relative array too short')
+            self.get_logger().warning('Encoder relative array too short')
             return
         swing_m = float(msg.data[index])
         cart_m = self._current_cart_axis_m()

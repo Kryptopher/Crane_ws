@@ -634,7 +634,7 @@ class AdaptiveIDPlayer(Node):
         self.get_logger().info(f'Estimate topic: {args.estimate_topic}')
         self.get_logger().info(f'ZV T topic:      {args.zv_t_topic}')
         if args.apply_zv_param:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Adaptive ZV apply enabled: {args.zv_param_node}.zv_T '
                 f'clamp=[{args.zv_t_min:.3f}, {args.zv_t_max:.3f}] '
                 f'alpha={args.zv_t_alpha:.2f}')
@@ -724,7 +724,7 @@ class AdaptiveIDPlayer(Node):
                 self.latest_cart_q_mm,
             )
         else:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 'MOTION_START: waiting for first payload sample to start ID')
 
     def _begin_id(self, t_motion: float, x_mm: float, q_mm: float | None = None):
@@ -751,7 +751,7 @@ class AdaptiveIDPlayer(Node):
             pass
 
         if self.args.dry_run:
-            self.get_logger().warn('Dry run: not publishing /traj_cmd')
+            self.get_logger().warning('Dry run: not publishing /traj_cmd')
             if self.args.start_immediately:
                 self._start_id_immediately()
             return
@@ -781,7 +781,7 @@ class AdaptiveIDPlayer(Node):
             return
         if not self.enable_cli.service_is_ready():
             if not self.enable_cli.wait_for_service(timeout_sec=0.5):
-                self.get_logger().warn(
+                self.get_logger().warning(
                     '/gantry/enable not available; press Enable to start playback')
                 return
         future = self.enable_cli.call_async(Trigger.Request())
@@ -793,24 +793,24 @@ class AdaptiveIDPlayer(Node):
         try:
             result = future.result()
         except Exception as exc:
-            self.get_logger().warn(f'/gantry/enable failed: {exc}')
+            self.get_logger().warning(f'/gantry/enable failed: {exc}')
             return
         if result is None:
-            self.get_logger().warn('/gantry/enable returned no result')
+            self.get_logger().warning('/gantry/enable returned no result')
             return
         if result.success:
             self.get_logger().info(f'/gantry/enable: {result.message}')
         else:
-            self.get_logger().warn(f'/gantry/enable rejected: {result.message}')
+            self.get_logger().warning(f'/gantry/enable rejected: {result.message}')
 
     def _start_id_immediately(self):
         if self.latest_payload_x_mm is None:
-            self.get_logger().warn('--start-immediately: no payload sample yet')
+            self.get_logger().warning('--start-immediately: no payload sample yet')
             return
         t = self.latest_motion_t if self.latest_motion_t is not None else 0.0
         self.motion_started = True
         self._begin_id(t, self.latest_payload_x_mm, self.latest_cart_q_mm)
-        self.get_logger().warn('ID started immediately (debug; not MOTION_START sync)')
+        self.get_logger().warning('ID started immediately (debug; not MOTION_START sync)')
 
     def _arm_traj_mode(self):
         cli = self.create_client(SetMode, '/gantry/set_mode')
@@ -874,7 +874,7 @@ class AdaptiveIDPlayer(Node):
 
     def _payload_float64multiarray_cb(self, msg: Float64MultiArray):
         if len(msg.data) <= self.args.pose_x_index:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Payload array too short for index {self.args.pose_x_index}')
             return
         t_motion = float(msg.data[0]) if len(msg.data) > 0 else None
@@ -886,7 +886,7 @@ class AdaptiveIDPlayer(Node):
         # [time, pitch_deg, roll_deg, x_rel_m, y_rel_m, z_rel_m, vx, vy, vz]
         index = 3 if self.args.axis == 'x' else 4
         if len(msg.data) <= index:
-            self.get_logger().warn('Encoder relative array too short')
+            self.get_logger().warning('Encoder relative array too short')
             return
         swing_m = float(msg.data[index])
         cart_m = self._current_cart_axis_m()
@@ -1175,14 +1175,14 @@ class AdaptiveIDPlayer(Node):
         try:
             result = future.result()
         except Exception as exc:
-            self.get_logger().warn(f'zv_T parameter update failed: {exc}')
+            self.get_logger().warning(f'zv_T parameter update failed: {exc}')
             return
         if result is None or not result.results:
-            self.get_logger().warn('zv_T parameter update returned no result')
+            self.get_logger().warning('zv_T parameter update returned no result')
             return
         if not result.results[0].successful:
             reason = result.results[0].reason or 'unknown reason'
-            self.get_logger().warn(f'zv_T parameter rejected: {reason}')
+            self.get_logger().warning(f'zv_T parameter rejected: {reason}')
 
     def _log_sample(self, t_motion: float, x_mm: float):
         if self.csv_writer is None or self.identifier.t0 is None:

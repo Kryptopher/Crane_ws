@@ -1117,7 +1117,7 @@ class CraneDashboardServer(Node):
         """Best-effort motor disable when dashboard exits (Ctrl+C on launch)."""
         self._stop_csv_log()
         self._stop_payload_stabilizer()
-        self.get_logger().warn(
+        self.get_logger().warning(
             'Dashboard shutdown — disabling gantry motors (/gantry/disable)')
         try:
             self._call_set_mode('IDLE', timeout=3.0)
@@ -1127,7 +1127,7 @@ class CraneDashboardServer(Node):
         if ok:
             self.get_logger().info(f'Gantry disabled: {msg}')
         else:
-            self.get_logger().warn(f'Gantry disable on exit: {msg}')
+            self.get_logger().warning(f'Gantry disable on exit: {msg}')
 
     def _wait_sensor_homing(self) -> bool:
         """Wait until gantry sensor homing finishes (auto-home before MISSION)."""
@@ -1310,7 +1310,7 @@ class CraneDashboardServer(Node):
         with self._gantry_lock:
             wps = list(self.waypoints)
         if not wps:
-            self.get_logger().warn('No waypoints')
+            self.get_logger().warning('No waypoints')
             return
 
         self._mission_stop.clear()
@@ -1325,7 +1325,7 @@ class CraneDashboardServer(Node):
 
         for i, wp in enumerate(wps):
             if self._mission_stop.is_set():
-                self.get_logger().warn('Mission stopped')
+                self.get_logger().warning('Mission stopped')
                 break
             tx = float(wp.get('x', 0.0))
             ty = float(wp.get('y', 0.0))

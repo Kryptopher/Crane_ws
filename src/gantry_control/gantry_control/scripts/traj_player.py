@@ -150,7 +150,7 @@ class TrajPlayer(Node):
                 self.destroy_subscription(sub)
                 return state['x'], state['y'], state['enabled'], True
         self.destroy_subscription(sub)
-        self.get_logger().warn('No /gantry/state — integrating from (0, 0)')
+        self.get_logger().warning('No /gantry/state — integrating from (0, 0)')
         return 0.0, 0.0, False, False
 
     def _arm_traj_mode(self):
@@ -193,7 +193,7 @@ class TrajPlayer(Node):
                 self.get_logger().info(f'/traj_cmd subscribers: {n}')
                 break
         else:
-            self.get_logger().warn('No /traj_cmd subscribers — publishing anyway')
+            self.get_logger().warning('No /traj_cmd subscribers — publishing anyway')
 
         self._publish(None, TrajCmd.PROFILE_START)
 

@@ -124,7 +124,7 @@ class TwoPhasePlayer(Node):
             future.add_done_callback(lambda f: self.get_logger().info('/gantry/enable returned'))
             self.get_logger().info('Requested /gantry/enable')
         else:
-            self.get_logger().warn('/gantry/enable unavailable; press Enable')
+            self.get_logger().warning('/gantry/enable unavailable; press Enable')
 
     def _ready(self) -> bool:
         if self.latest_state is None or self.latest_payload_wall is None:
@@ -224,7 +224,7 @@ class TwoPhasePlayer(Node):
             elif t >= self.args.id_duration:
                 if self.accepted is None:
                     self.shaper = self._make_shaper(self.args.fallback_t, 0.0)
-                    self.get_logger().warn(f'ID timeout; using fallback T={self.args.fallback_t:.3f}s')
+                    self.get_logger().warning(f'ID timeout; using fallback T={self.args.fallback_t:.3f}s')
                 self._enter_id_stop()
             else:
                 return self.args.id_vx_mm_s, self.args.id_vy_mm_s
@@ -280,7 +280,7 @@ class TwoPhasePlayer(Node):
         stop_dist = speed * T * (2.0 - 2.0 * A0 - A1)
         cruise_dist = self.args.target_distance_mm - start_dist - stop_dist
         if cruise_dist < 0.0:
-            self.get_logger().warn('Target too short for full shaped move; stopping')
+            self.get_logger().warning('Target too short for full shaped move; stopping')
             self.state = 'residual'
             self.state_wall = time.monotonic()
             return 0.0, 0.0

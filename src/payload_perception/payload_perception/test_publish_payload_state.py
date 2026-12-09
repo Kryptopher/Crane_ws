@@ -33,7 +33,7 @@ class FakePayloadState(Node):
                     f'/payload/state subscribers: {self._pub.get_subscription_count()}')
                 break
         else:
-            self.get_logger().warn('No subscribers on /payload/state')
+            self.get_logger().warning('No subscribers on /payload/state')
 
     def _tick(self):
         t = time.monotonic() - self._t0

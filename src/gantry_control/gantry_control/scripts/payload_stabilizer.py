@@ -172,7 +172,7 @@ class PayloadStabilizer(Node):
 
     def _payload_cb(self, msg: Float64MultiArray):
         if len(msg.data) <= 4:
-            self.get_logger().warn('Payload relative array too short')
+            self.get_logger().warning('Payload relative array too short')
             return
         self.latest_payload_time = float(msg.data[0])
         self.latest_payload_wall = time.monotonic()

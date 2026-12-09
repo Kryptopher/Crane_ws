@@ -36,7 +36,7 @@ class TrajStreamExample(Node):
             if self._pub.get_subscription_count() > 0:
                 break
         else:
-            self.get_logger().warn('No /traj_cmd subscribers yet')
+            self.get_logger().warning('No /traj_cmd subscribers yet')
         self._timer = self.create_timer(self._period, self._tick)
 
     def _tick(self):

@@ -200,7 +200,7 @@ class AdaptiveShaperPlayer(Node):
             self.get_logger().info('Press Enable to start TRAJ realtime STREAM')
             return
         if not self.enable_cli.wait_for_service(timeout_sec=2.0):
-            self.get_logger().warn('/gantry/enable unavailable; press Enable manually')
+            self.get_logger().warning('/gantry/enable unavailable; press Enable manually')
             self.start_requested = True
             return
         self.start_requested = True
@@ -220,7 +220,7 @@ class AdaptiveShaperPlayer(Node):
         try:
             result = future.result()
         except Exception as exc:
-            self.get_logger().warn(f'/gantry/enable failed: {exc}')
+            self.get_logger().warning(f'/gantry/enable failed: {exc}')
             return
         if result is not None:
             self.get_logger().info(f'/gantry/enable: {result.message}')
@@ -244,7 +244,7 @@ class AdaptiveShaperPlayer(Node):
         # [time, pitch_deg, roll_deg, x_rel_m, y_rel_m, z_rel_m, vx, vy, vz]
         index = 3 if self.args.axis == 'x' else 4
         if len(msg.data) <= index:
-            self.get_logger().warn('Encoder relative array too short')
+            self.get_logger().warning('Encoder relative array too short')
             return
 
         swing_m = float(msg.data[index])
@@ -437,12 +437,12 @@ class AdaptiveShaperPlayer(Node):
             elif fallback_target_stop_ready:
                 remaining = self._remaining_target_distance_mm()
                 stop_dist = self._adaptive_stop_distance_mm()
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f'No accepted estimate before target stop point at move_t={move_t:.2f}s; '
                     f'using fallback T={self.args.fallback_t:.3f}s '
                     f'remaining={remaining:.1f}mm stop_dist={stop_dist:.1f}mm')
             elif self.accepted is None:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f'No accepted estimate by {move_t:.2f}s; using fallback T={self.args.fallback_t:.3f}s')
             else:
                 self.get_logger().info(
