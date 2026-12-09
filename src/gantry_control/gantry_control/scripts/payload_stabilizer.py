@@ -85,6 +85,14 @@ class PayloadStabilizer(Node):
         self._last_control_payload_time: float | None = None
         self._last_csv_flush_wall = time.monotonic()
         self._lqg: dict[str, dict[str, np.ndarray]] = {}
+        # Static encoder offset per axis, removed from every reading once known.
+        # Estimated as the mean over exactly one swing period while the cart is
+        # held still, which cancels the swing at any amplitude and phase.
+        self.angle_offset_deg: dict[str, float] = {'x': 0.0, 'y': 0.0}
+        self.swing_offset_mm: dict[str, float] = {'x': 0.0, 'y': 0.0}
+        self._offset_samples: deque[tuple[float, float, float, float, float]] = deque()
+        self._collect_offset = False
+        self._has_published = False
 
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, depth=10)
         self.traj_pub = self.create_publisher(TrajCmd, '/traj_cmd', qos)
@@ -116,7 +124,9 @@ class PayloadStabilizer(Node):
 
     def destroy_node(self):
         try:
-            if rclpy.ok():
+            # Only a node that has commanded the cart sends the exit stops; one
+            # refused at start must not cut into another node's stream.
+            if rclpy.ok() and self._has_published:
                 for _ in range(3):
                     self._publish_stream(0.0, 0.0)
                     time.sleep(0.01)
@@ -159,6 +169,10 @@ class PayloadStabilizer(Node):
             'rms_window_mm',
             'max_abs_window_mm',
             'status',
+            'angle_offset_x_deg',
+            'angle_offset_y_deg',
+            'swing_offset_x_mm',
+            'swing_offset_y_mm',
         ])
         self.csv_file.flush()
         self.get_logger().info(f'CSV log: {path}')
@@ -177,10 +191,17 @@ class PayloadStabilizer(Node):
         self.latest_payload_time = float(msg.data[0])
         self.latest_payload_wall = time.monotonic()
         self._payload_sequence += 1
-        self.latest_swing_mm['x'] = 1000.0 * float(msg.data[3])
-        self.latest_swing_mm['y'] = 1000.0 * float(msg.data[4])
-        self.latest_angle_deg['x'] = float(msg.data[1])
-        self.latest_angle_deg['y'] = float(msg.data[2])
+        raw_sx = 1000.0 * float(msg.data[3])
+        raw_sy = 1000.0 * float(msg.data[4])
+        raw_ax = float(msg.data[1])
+        raw_ay = float(msg.data[2])
+        if self._collect_offset:
+            self._offset_samples.append(
+                (self.latest_payload_time, raw_ax, raw_ay, raw_sx, raw_sy))
+        self.latest_swing_mm['x'] = raw_sx - self.swing_offset_mm['x']
+        self.latest_swing_mm['y'] = raw_sy - self.swing_offset_mm['y']
+        self.latest_angle_deg['x'] = raw_ax - self.angle_offset_deg['x']
+        self.latest_angle_deg['y'] = raw_ay - self.angle_offset_deg['y']
         if (
             self._awaiting_post_arm_payload
             and self._payload_sequence > self._arm_payload_sequence
@@ -285,17 +306,67 @@ class PayloadStabilizer(Node):
             self.start_timer.cancel()
         except Exception:
             pass
-        if self.args.start_delay_s > 0.0:
+        observe_s = self.args.start_delay_s
+        if self.args.angle_offset == 'window':
+            observe_s = max(observe_s, self._offset_window_s() + 0.05)
+            self._offset_samples.clear()
+            self._collect_offset = True
+        if observe_s > 0.0:
             self.start_wall = time.monotonic()
-            self.delay_until_wall = self.start_wall + self.args.start_delay_s
+            self.delay_until_wall = self.start_wall + observe_s
             self.get_logger().info(
-                f'Observing payload for {self.args.start_delay_s:.2f}s before damping')
+                f'Observing payload for {observe_s:.2f}s before damping'
+                + (' (estimating encoder offset)' if self._collect_offset else ''))
             return
         self._activate_control()
+
+    def _offset_window_s(self) -> float:
+        omega = math.sqrt(9.80665 / self.args.rope_length_m)
+        return self.args.offset_periods * 2.0 * math.pi / omega
+
+    def _finish_offset_estimate(self):
+        """Mean of each axis over the last whole swing period(s) = static offset."""
+        self._collect_offset = False
+        window = self._offset_window_s()
+        samples = [s for s in self._offset_samples if s[0] is not None]
+        self._offset_samples.clear()
+        if len(samples) < 10:
+            self.get_logger().warning(
+                f'Offset estimate skipped: only {len(samples)} payload samples')
+            return
+        t_end = samples[-1][0]
+        used = [s for s in samples if s[0] >= t_end - window]
+        span = used[-1][0] - used[0][0]
+        if span < 0.9 * window:
+            self.get_logger().warning(
+                f'Offset window {span:.2f}s is shorter than one swing period '
+                f'({window:.2f}s); estimate may include swing')
+        arr = np.array([u[1:] for u in used])
+        # Least squares: offset + swing at omega with a linearly varying
+        # amplitude, so the slow decay over the window does not bias the offset.
+        t = np.array([u[0] for u in used])
+        t = t - t.mean()
+        omega = math.sqrt(9.80665 / self.args.rope_length_m)
+        c, si = np.cos(omega * t), np.sin(omega * t)
+        basis = np.column_stack([np.ones_like(t), c, si, t * c, t * si])
+        mean = np.linalg.lstsq(basis, arr, rcond=None)[0][0]
+        self.angle_offset_deg = {'x': float(mean[0]), 'y': float(mean[1])}
+        self.swing_offset_mm = {'x': float(mean[2]), 'y': float(mean[3])}
+        for axis in ('x', 'y'):
+            if self.latest_angle_deg[axis] is not None:
+                self.latest_angle_deg[axis] -= self.angle_offset_deg[axis]
+            if self.latest_swing_mm[axis] is not None:
+                self.latest_swing_mm[axis] -= self.swing_offset_mm[axis]
+        self.get_logger().info(
+            f'Encoder offset over {span:.2f}s ({len(used)} samples): '
+            f'angle x {mean[0]:+.3f} y {mean[1]:+.3f} deg, '
+            f'swing x {mean[2]:+.2f} y {mean[3]:+.2f} mm (removed)')
 
     def _activate_control(self):
         if self.done or self.control_active:
             return
+        if self._collect_offset:
+            self._finish_offset_estimate()
         for axis in self.active_axes:
             self.start_cart_mm[axis] = self.latest_cart_mm[axis]
             self.filtered_swing_mm[axis] = initial_filtered_measurement(
@@ -336,6 +407,15 @@ class PayloadStabilizer(Node):
             if now - self._last_status_wall > 1.0:
                 self._last_status_wall = now
                 self.get_logger().info('Waiting for homed gantry state and fresh payload data')
+            return
+        others = self.count_publishers('/traj_cmd') - 1
+        if others > 0:
+            # Do not publish anything: a stop command here would cut into the
+            # other node's stream.
+            self._abort(
+                f'{others} other node(s) already publish /traj_cmd '
+                '(another stabilizer or player running?); not starting',
+                publish_stop=False)
             return
         if not self.args.no_arm:
             self.arming = True
@@ -747,6 +827,7 @@ class PayloadStabilizer(Node):
         if self.latest_gantry is not None:
             msg.x = float(self.latest_gantry.x)
             msg.y = float(self.latest_gantry.y)
+        self._has_published = True
         self.traj_pub.publish(msg)
 
     def _log_row(
@@ -791,6 +872,10 @@ class PayloadStabilizer(Node):
             rms,
             max_abs,
             status,
+            self.angle_offset_deg['x'],
+            self.angle_offset_deg['y'],
+            self.swing_offset_mm['x'],
+            self.swing_offset_mm['y'],
         ])
         # The control path runs on each encoder sample.  Flushing every row
         # can occasionally block long enough to delay DDS callbacks, which
@@ -803,11 +888,12 @@ class PayloadStabilizer(Node):
             self.csv_file.flush()
             self._last_csv_flush_wall = time.monotonic()
 
-    def _abort(self, reason: str):
+    def _abort(self, reason: str, publish_stop: bool = True):
         if self.done:
             return
         self.aborted = True
-        self._publish_stream(0.0, 0.0)
+        if publish_stop:
+            self._publish_stream(0.0, 0.0)
         self.get_logger().error(f'Stabilization aborted: {reason}')
         if self.csv_file is not None:
             self.csv_file.flush()
@@ -928,6 +1014,13 @@ def parse_args():
         help='Return to the initial cart position only after angle and rate are quiet.',
     )
     p.add_argument('--rope-length-m', type=float, default=0.90)
+    p.add_argument(
+        '--angle-offset', choices=('window', 'none'), default='window',
+        help=('window: hold the cart still for --offset-periods swing periods, take '
+              'the mean angle/swing per axis as the encoder offset and remove it '
+              '(stops drift from a slightly offset encoder zero); none: use raw values.'),
+    )
+    p.add_argument('--offset-periods', type=float, default=1.0)
     p.add_argument('--model-zeta', type=float, default=0.02)
     p.add_argument('--actuator-time-constant-s', type=float, default=0.045)
     p.add_argument('--angle-measurement-std-deg', type=float, default=0.06)
@@ -971,6 +1064,7 @@ def check_args(args) -> bool:
         ('--done-max-abs-deg', args.done_max_abs_deg > 0.0),
         ('--settle-hold-s', args.settle_hold_s >= 0.0),
         ('--rope-length-m', args.rope_length_m > 0.0),
+        ('--offset-periods', args.offset_periods >= 0.5),
         ('--model-zeta', 0.0 <= args.model_zeta < 1.0),
         ('--actuator-time-constant-s', args.actuator_time_constant_s > 0.0),
         ('--angle-measurement-std-deg', args.angle_measurement_std_deg > 0.0),
