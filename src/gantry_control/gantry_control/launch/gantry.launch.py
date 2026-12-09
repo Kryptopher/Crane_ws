@@ -62,6 +62,15 @@ def _encoder_rope_length_default(encoder_serial_yaml):
         return '0.9144'
 
 
+def _fastdds_profiles_var():
+    """Fast DDS 2.x (Humble, Iron, Jazzy) reads only FASTRTPS_DEFAULT_PROFILES_FILE.
+    Fast DDS 3 (Kilted and later) reads both names, so setting both loads the XML
+    twice (XMLPARSER errors) and the legacy name logs a deprecation warning."""
+    if os.environ.get('ROS_DISTRO', 'humble') in ('humble', 'iron', 'jazzy'):
+        return 'FASTRTPS_DEFAULT_PROFILES_FILE'
+    return 'FASTDDS_DEFAULT_PROFILES_FILE'
+
+
 def generate_launch_description():
     launch_dir = os.path.dirname(os.path.abspath(__file__))
     config_dir = os.path.normpath(os.path.join(launch_dir, '..', 'config'))
@@ -74,8 +83,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         SetEnvironmentVariable('JETSON_MODEL_NAME', 'JETSON_ORIN_NANO'),
-        SetEnvironmentVariable('FASTRTPS_DEFAULT_PROFILES_FILE', fastdds_no_shm_xml),
-        SetEnvironmentVariable('FASTDDS_DEFAULT_PROFILES_FILE', fastdds_no_shm_xml),
+        SetEnvironmentVariable(_fastdds_profiles_var(), fastdds_no_shm_xml),
 
         DeclareLaunchArgument('joy_dev', default_value='/dev/input/js0'),
         SetEnvironmentVariable(
