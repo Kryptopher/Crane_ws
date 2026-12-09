@@ -50,14 +50,16 @@ target_link_libraries(gantry_controller
   ${SFOUNDATION_LIB}
 )
 
-ament_target_dependencies(gantry_controller
-  rclcpp
-  std_msgs
-  std_srvs
-  geometry_msgs
-  nav_msgs
-  sensor_msgs
-  tf2_ros
+# Link ROS packages by their CMake targets. ament_target_dependencies was removed in
+# Lyrical; this form works on Humble (Jetson) and Lyrical (PC).
+target_link_libraries(gantry_controller
+  rclcpp::rclcpp
+  tf2_ros::tf2_ros
+  ${std_msgs_TARGETS}
+  ${std_srvs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  ${nav_msgs_TARGETS}
+  ${sensor_msgs_TARGETS}
 )
 
 # Link with generated message/service headers

@@ -855,7 +855,9 @@ def estimate_free_swing_frequency(
     rhs[:, 0] = np.sum(positions)
     rhs[:, 1] = cosine @ positions
     rhs[:, 2] = sine @ positions
-    coefficients_grid = np.linalg.solve(normal, rhs)
+    # rhs is a stack of vectors, one per frequency. NumPy 2 reads a 2-D b as a
+    # matrix, so add the column axis explicitly (same result on NumPy 1).
+    coefficients_grid = np.linalg.solve(normal, rhs[..., None])[..., 0]
 
     # SSE = y'y - 2*b'X'y + b'X'Xb.  Avoid constructing a prediction matrix
     # for every candidate while retaining the same least-squares objective.
