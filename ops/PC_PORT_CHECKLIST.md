@@ -39,22 +39,21 @@ Firmware sources are in `ops/wall_tracker/firmware/`.
 - `~/.bashrc`: sources Humble and then `ros2_ws`, `vision_ws`, `crane_ws` overlays; `COLCON_LOG_PATH=~/.colcon_log`.
 - Jetson-only services, not needed on the PC: `jetson-bridge-ap`, `tailscaled`, `tmate`, the tailscale watchdog cron job.
 
-## PC steps
+## PC steps (status 2026-12-09)
 
-1. Updates installed and rebooted onto 7.0.0-48 (needs sudo, done by the user).
-2. Secure Boot: sign out-of-tree modules with a MOK key, or disable Secure Boot. Decision pending.
-3. Exar driver: apply `ops/exar_k7.patch`, build and install with DKMS so it rebuilds on kernel updates.
-   Udev rule as on the Jetson, without the cdc_acm blacklist.
-4. IC cart: retired, not ported. No CH341 driver is needed.
-5. Udev symlinks so crane and LSMS devices never swap: `/dev/crane_hub` and `/dev/crane_encoder`,
-   matched by USB ID and serial number.
-6. sFoundation: build `sFoundation/sFoundation` (builds clean with GCC 15), install to `/usr/local/lib`, `ldconfig`.
-7. Python: `python3-pandas` from apt.
-8. Workspace: clone `Kryptopher/Crane_ws` to `~/crane_ws`, `rosdep install`, `colcon build`. Port any Humble-only
-   API use to Lyrical as the build finds it.
-9. Separation from LSMS: `.bashrc` keeps only `/opt/ros/lyrical`. A `crane` shell function sources
-   `~/crane_ws/install/setup.bash` and sets `ROS_DOMAIN_ID=42` and `COLCON_LOG_PATH=~/.colcon_log/crane`;
-   an `lsms` function does the same for `~/lsms_ws` (domain 0). Dashboard ports 8080, 8081 and 8092 are used by crane nodes;
-   check LSMS does not use them.
-10. Check on hardware: hub found by sFoundation, encoder at 500000 baud, then a dry `gantry.launch.py`
-    with `controller_rt:=true` and a jitter measurement against the Jetson.
+1. Done: updates installed, rebooted onto 7.0.0-48.
+2. Done: crane_ws copied (rsync of the repo, without log/, build/ and install/), on branch amplitude-bias-correction.
+3. Done: `~/.bash_aliases` has `crane` and `lsms` commands. `crane` sets ROS_DOMAIN_ID=42,
+   `COLCON_LOG_PATH=~/.colcon_log/crane` and a crane-only Python folder `~/.local/crane-py` (osqp 1.1.3, from pip).
+   `lsms` only sources `~/lsms_ws/install` with domain 0, so LSMS works as before. `.bashrc` is unchanged.
+4. Done: `colcon build` passes for all 5 packages on Lyrical after two portable fixes (commit 20b82ff):
+   `ament_target_dependencies` replaced by target linking, and a NumPy 2 fix in `nonzero_ic_shaper.py`.
+   The trial build used sFoundation from `~/teknic` through CMAKE_LIBRARY_PATH.
+5. To do (sudo): `sudo bash ~/crane_ws/ops/pc_setup_root.sh`. Installs pandas and dkms, sFoundation to /usr/local/lib,
+   the patched Exar driver through DKMS, a udev rule that moves only the hub (2890:0213) from cdc_acm to the Exar
+   driver, and starts MOK enrolment if Secure Boot is on (then one reboot with someone at the screen).
+   No other udev rules are needed: sFoundation finds the hub itself and the encoder config uses its /dev/serial/by-id path.
+6. To do: rebuild with the installed sFoundation, rerun `colcon test` (expected: all pass).
+7. To do on hardware: hub found by sFoundation, encoder at 500000 baud, a dry `gantry.launch.py` with
+   `controller_rt:=true`, and a timing-jitter comparison with the Jetson.
+8. After the port: remove the IC cart code (see above).
