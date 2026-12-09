@@ -1,7 +1,8 @@
 # Where the paper data lives
 
 Surveyed on the Jetson on 2026-12-09. `crane_ws/log/`, `crane_ws/logs/` and `AIS/ais_sim/out/` are ignored by git,
-so everything marked "Jetson only" exists only on the Jetson's SD card until it is backed up.
+so everything marked "Jetson only" exists only on the Jetson's SD card. On 2026-12-09 the CEP, MSSP and adaptive NZIC
+data above were copied to the lab PC in `~/paper_data_backup/` (same paths below it; file counts checked).
 
 ## CEP paper (adaptive input shaping, AIS)
 
@@ -10,6 +11,7 @@ so everything marked "Jetson only" exists only on the Jetson's SD card until it 
 | Hardware experiments, L = 0.5 to 1.3 m | `~/crane_ws/log/paper_single_tests/Final_Async_1000mm_v150_20260622/` (L050, L070, L090, L090_extra, L110, L130) | 255 MB | Jetson only; a copy is on OneDrive (`Project_05_Camera_Crane/Experiment/`), per `FINAL_ASYNC_AIS_PAPER_HANDOFF_2026-10-26.md` |
 | Simulation code, paper sections, final figures | `~/AIS` (git, pushed) and `~/ais-release` (public) | | GitHub |
 | Simulation outputs the figures are redrawn from | `~/AIS/ais_sim/out/` (514 files) | 190 MB | Jetson only |
+| Experiment analysis: MATLAB modal analysis and boxplots (8 `.m`), results `modal_final_v3_quant_filtered/`, 38 figures in `Figures_FinalAsync_SVG/`, boxplot tables and run copies in `extras/` | `~/from_windows/` | 347 MB | PC `~/paper_data_backup/from_windows` |
 
 ## MSSP paper (nonzero initial condition, NZIC)
 
