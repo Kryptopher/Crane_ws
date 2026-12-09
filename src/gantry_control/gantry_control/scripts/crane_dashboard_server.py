@@ -14,6 +14,7 @@ import csv
 import json
 import math
 import os
+import shlex
 import signal
 import subprocess
 import threading
@@ -54,7 +55,10 @@ class CraneDashboardServer(Node):
         self.declare_parameter('position_tolerance_m', 0.008)
         self.declare_parameter('homing_timeout_s', 120.0)  # must exceed the controller's 90 s
         self.declare_parameter('stack_pose_publish_hz', 100.0)
-        self.declare_parameter('csv_dir', '/home/sanjay/crane_ws/csv')
+        # Paths come from the home directory, so the same code runs on the Jetson
+        # (/home/sanjay) and the lab PC (/home/lsms).
+        self.declare_parameter('workspace_dir', '~/crane_ws')
+        self.declare_parameter('csv_dir', '~/crane_ws/csv')
         self.declare_parameter('csv_log_dir', '~/payload_logs')
         self.declare_parameter('csv_log_hz', 50.0)
 
@@ -67,6 +71,8 @@ class CraneDashboardServer(Node):
         self.homing_timeout_s = float(self.get_parameter('homing_timeout_s').value)
         self.stack_pose_publish_hz = float(
             self.get_parameter('stack_pose_publish_hz').value)
+        self.workspace_dir = Path(
+            os.path.expanduser(str(self.get_parameter('workspace_dir').value)))
         self.csv_dir = os.path.expanduser(str(self.get_parameter('csv_dir').value))
         self.csv_log_dir = os.path.expanduser(str(self.get_parameter('csv_log_dir').value))
         self.csv_log_hz = float(self.get_parameter('csv_log_hz').value)
@@ -1251,17 +1257,18 @@ class CraneDashboardServer(Node):
             if not self.gantry.get('move_done', True):
                 return False, 'Gantry is still moving — wait for arrival first'
 
-        log_dir = Path('/home/sanjay/crane_ws/log/payload_stabilizer')
+        ws = self.workspace_dir
+        log_dir = ws / 'log' / 'payload_stabilizer'
         log_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime('%Y%m%d_%H%M%S')
         csv_path = log_dir / f'dashboard_both_{stamp}.csv'
         terminal_log_path = log_dir / f'dashboard_both_{stamp}.log'
         command_text = (
-            'cd /home/sanjay/crane_ws\n'
+            f'cd {shlex.quote(str(ws))}\n'
             'source install/setup.bash\n'
             'ros2 run gantry_control payload_stabilizer.py '
             '--rate-hz 200 '
-            f'--log-csv {csv_path}'
+            f'--log-csv {shlex.quote(str(csv_path))}'
         )
         cmd = ['bash', '-lc', command_text]
         try:
@@ -1270,7 +1277,7 @@ class CraneDashboardServer(Node):
             terminal_log.flush()
             self._stabilizer_proc = subprocess.Popen(
                 cmd,
-                cwd='/home/sanjay/crane_ws',
+                cwd=str(ws),
                 start_new_session=True,
                 stdout=terminal_log,
                 stderr=subprocess.STDOUT,
