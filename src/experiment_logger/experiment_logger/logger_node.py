@@ -14,6 +14,8 @@ from __future__ import annotations
 import csv
 import math
 import os
+import signal
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -22,6 +24,7 @@ from typing import Deque, List, Optional
 import rclpy
 from gantry_control.msg import GantryState, TrajCmd
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import (
     DurabilityPolicy,
     QoSProfile,
@@ -621,16 +624,26 @@ class LoggerNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    # rclpy's own SIGINT handler shuts the context down while spin() is still
+    # waiting, which raised RCLError and skipped the final CSV flush. Handle
+    # SIGINT and SIGTERM here and stop spinning cleanly instead.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    stop = threading.Event()
+
+    def _on_signal(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
     node = None
     try:
         node = LoggerNode()
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        while not stop.is_set() and rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.1)
     finally:
         if node is not None:
-            node.destroy_node()
+            node.destroy_node()  # flushes and closes the CSVs
         if rclpy.ok():
             rclpy.shutdown()
 

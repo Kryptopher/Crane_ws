@@ -14,6 +14,7 @@ import csv
 import json
 import math
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -30,6 +31,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParameters
 from sensor_msgs.msg import CompressedImage
@@ -91,6 +93,7 @@ class CraneDashboardServer(Node):
         self.waypoints: List[Dict[str, Any]] = []
         self.mission_running = False
         self._mission_stop = threading.Event()
+        self.shutting_down = False
         self._motion_lock = threading.Lock()
         self._goto_running = False
         self._goto_status: Dict[str, str] = {'state': 'idle', 'message': ''}
@@ -714,8 +717,10 @@ class CraneDashboardServer(Node):
             last_rx = self._payload_last_rx
         return last_rx > 0.0 and (time.monotonic() - last_rx) < max_age_s
 
-    def _call_trigger(self, client, timeout: float = 5.0) -> tuple[bool, str]:
-        if not client.wait_for_service(timeout_sec=2.0):
+    def _call_trigger(
+        self, client, timeout: float = 5.0, service_wait_s: float = 2.0,
+    ) -> tuple[bool, str]:
+        if not client.wait_for_service(timeout_sec=service_wait_s):
             return False, f'Service {client.srv_name} not available'
         future = client.call_async(Trigger.Request())
         if not self._wait_future(future, timeout):
@@ -878,8 +883,9 @@ class CraneDashboardServer(Node):
         target_x: float = 0.0,
         target_y: float = 0.0,
         timeout: float = 30.0,
+        service_wait_s: float = 2.0,
     ) -> tuple[bool, str]:
-        if not self._set_mode_cli.wait_for_service(timeout_sec=2.0):
+        if not self._set_mode_cli.wait_for_service(timeout_sec=service_wait_s):
             return False, 'Service /gantry/set_mode not available'
         req = SetMode.Request()
         req.mode = mode
@@ -1114,20 +1120,43 @@ class CraneDashboardServer(Node):
         self._call_set_mode('IDLE')
 
     def safe_shutdown_gantry(self) -> None:
-        """Best-effort motor disable when dashboard exits (Ctrl+C on launch)."""
-        self._stop_csv_log()
-        self._stop_payload_stabilizer()
-        self.get_logger().warning(
-            'Dashboard shutdown — disabling gantry motors (/gantry/disable)')
-        try:
-            self._call_set_mode('IDLE', timeout=3.0)
-        except Exception:
-            pass
-        ok, msg = self._call_trigger(self._disable_cli, timeout=5.0)
-        if ok:
-            self.get_logger().info(f'Gantry disabled: {msg}')
+        """Best-effort IDLE + motor disable when the dashboard exits.
+
+        Called from main() on SIGINT/SIGTERM while the ROS context is still
+        valid and the executor is still spinning, so service responses are
+        processed. Kept to about 4 s so ros2 launch never escalates to SIGKILL.
+        If gantry_controller has already exited (normal in a full launch: it
+        E-stops itself on SIGINT), log one line and move on.
+        """
+        self.shutting_down = True
+        self._mission_stop.set()
+        self.mission_running = False
+        set_mode_up = self._set_mode_cli.wait_for_service(timeout_sec=0.3)
+        disable_up = self._disable_cli.wait_for_service(timeout_sec=0.3)
+        if not set_mode_up and not disable_up:
+            self.get_logger().warning(
+                'Dashboard shutdown: gantry_controller not reachable, '
+                'skipping IDLE and /gantry/disable')
         else:
-            self.get_logger().warning(f'Gantry disable on exit: {msg}')
+            self.get_logger().warning(
+                'Dashboard shutdown: setting IDLE and disabling gantry motors')
+            if set_mode_up:
+                try:
+                    ok, msg = self._call_set_mode(
+                        'IDLE', timeout=1.0, service_wait_s=0.0)
+                    if not ok:
+                        self.get_logger().warning(f'IDLE on exit: {msg}')
+                except Exception as exc:
+                    self.get_logger().warning(f'IDLE on exit failed: {exc}')
+            if disable_up:
+                ok, msg = self._call_trigger(
+                    self._disable_cli, timeout=1.5, service_wait_s=0.0)
+                if ok:
+                    self.get_logger().info(f'Gantry disabled: {msg}')
+                else:
+                    self.get_logger().warning(f'Gantry disable on exit: {msg}')
+        self._stop_csv_log()
+        self._stop_payload_stabilizer(timeout=0.5)
 
     def _wait_sensor_homing(self) -> bool:
         """Wait until gantry sensor homing finishes (auto-home before MISSION)."""
@@ -1254,14 +1283,14 @@ class CraneDashboardServer(Node):
             f'Payload stabilizer started pid={self._stabilizer_proc.pid} log={csv_path}')
         return True, f'Payload stabilizer started ({csv_path})'
 
-    def _stop_payload_stabilizer(self) -> None:
+    def _stop_payload_stabilizer(self, timeout: float = 2.0) -> None:
         proc = self._stabilizer_proc
         if proc is None or proc.poll() is not None:
             self._stabilizer_proc = None
             return
         try:
             proc.terminate()
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=timeout)
         except Exception:
             try:
                 proc.kill()
@@ -1406,6 +1435,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = self.path.split('?', 1)[0]
         data = self._read_json()
         node = dashboard_node
+        if node is None or getattr(node, 'shutting_down', False):
+            self._json_response(
+                {'status': 'error', 'message': 'Dashboard is shutting down'}, 503)
+            return
 
         if path.startswith('/action/'):
             name = path[len('/action/'):].strip('/')
@@ -1551,36 +1584,59 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
 
-def run_http_server(port: int) -> None:
-    httpd = ThreadingHTTPServer(('0.0.0.0', port), DashboardHandler)
-    print(f'\n  Crane ops UI: http://0.0.0.0:{port}/\n')
+def run_http_server(httpd: ThreadingHTTPServer) -> None:
+    host, port = httpd.server_address[:2]
+    print(f'\n  Crane ops UI: http://{host}:{port}/\n')
     httpd.serve_forever()
 
 
 def main(args=None) -> None:
     global dashboard_node
-    rclpy.init(args=args)
+    # rclpy's own SIGINT handler shuts the context down before any cleanup can
+    # run, so /gantry/disable could never be sent on Ctrl+C. Handle SIGINT and
+    # SIGTERM here instead (ros2 launch sends SIGINT, then SIGTERM after ~5 s).
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    stop = threading.Event()
+
+    def _on_signal(signum, _frame) -> None:
+        if not stop.is_set():
+            print(f'\n[crane_dashboard] {signal.Signals(signum).name} — shutting down…',
+                  flush=True)
+        stop.set()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
     dashboard_node = CraneDashboardServer()
     # The dashboard callbacks are short. Eight Python executor workers consumed
     # nearly one CPU core while contending on the GIL at high encoder rates;
     # two workers retain service-response concurrency without that overhead.
     executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(dashboard_node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
 
-    port = dashboard_node.dashboard_port
-    http_thread = threading.Thread(target=run_http_server, args=(port,), daemon=True)
+    httpd = ThreadingHTTPServer(('0.0.0.0', dashboard_node.dashboard_port), DashboardHandler)
+    http_thread = threading.Thread(target=run_http_server, args=(httpd,), daemon=True)
     http_thread.start()
 
     try:
-        executor.spin()
-    except KeyboardInterrupt:
-        print('\n[crane_dashboard] Ctrl+C — shutting down…')
+        while not stop.wait(0.5):
+            if not spin_thread.is_alive():
+                dashboard_node.get_logger().error('Executor stopped unexpectedly')
+                break
+        # The executor is still spinning here, so the IDLE/disable responses
+        # are processed.
+        dashboard_node.safe_shutdown_gantry()
     finally:
-        if dashboard_node is not None:
-            dashboard_node.safe_shutdown_gantry()
-            dashboard_node.destroy_node()
-        print('[crane_dashboard] Exit complete.')
-        rclpy.shutdown()
+        httpd.shutdown()
+        httpd.server_close()
+        executor.shutdown(timeout_sec=1.0)
+        dashboard_node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        spin_thread.join(timeout=1.0)
+        print('[crane_dashboard] Exit complete.', flush=True)
 
 
 if __name__ == '__main__':
