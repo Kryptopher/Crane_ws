@@ -22,7 +22,7 @@ data listed below were copied to the lab PC in `~/paper_data_backup/` (same path
 ## Adaptive NZIC paper (adaptive input shaping with a nonzero initial condition)
 
 Described in `src/gantry_control/gantry_control/docs/ADAPTIVE_IS_PAPER_HANDOFF_2026-10-26.md`; Overleaf sections in
-`docs/overleaf_nonzero_ic/`. All Jetson only.
+`docs/overleaf_nonzero_ic/`. The reference runs, the professor campaign folder, the `professor_*` files, the mismatch zip and `decay_sweep_*` are in the PC backup; the earlier development runs are Jetson only.
 
 | What | Where | Dates |
 |---|---|---|
