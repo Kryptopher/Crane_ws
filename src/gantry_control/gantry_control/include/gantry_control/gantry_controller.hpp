@@ -336,10 +336,10 @@ private:
   double homing_seek_vel_ms_;
   double homing_seek_vx_ms_;
   double homing_seek_vy_ms_;
-  size_t home_left_node_;
   size_t home_back_node_;
-  bool home_left_input_b_;
+  size_t home_left_node_;
   bool home_back_input_b_;
+  bool home_left_input_b_;
   bool home_back_input_active_high_;
   bool home_left_input_active_high_;
   int homing_input_debounce_ticks_;
