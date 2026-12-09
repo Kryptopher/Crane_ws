@@ -604,14 +604,16 @@ class PayloadStabilizer(Node):
         }
         return self._limit_vector(raw, self.args.max_vel_mm_s), 'legacy_pd'
 
-    def _phased_pd_command(
+    def _cart_return_command(
         self,
         angle_deg: dict[str, float],
         rate_deg_s: dict[str, float],
         cart_offset: dict[str, float],
         cart_offset_mag: float,
-    ) -> tuple[dict[str, float], str]:
-        """Direct-angle PD; cart return is deferred until the payload is quiet."""
+    ) -> tuple[dict[str, float], str] | None:
+        """Gentle return to the start position once angle and rate have been quiet
+        for --settle-hold-s (only with --return-cart-after-settle). Returns None
+        while the payload still needs damping."""
         quiet = (
             self._vector_mag(angle_deg) <= self.args.angle_deadband_deg
             and self._vector_mag(rate_deg_s) <= self.args.angle_rate_deadband_deg_s
@@ -634,6 +636,19 @@ class PayloadStabilizer(Node):
                  for axis in self.active_axes},
                 self.args.max_return_vel_mm_s,
             ), 'cart_return_after_settle'
+        return None
+
+    def _phased_pd_command(
+        self,
+        angle_deg: dict[str, float],
+        rate_deg_s: dict[str, float],
+        cart_offset: dict[str, float],
+        cart_offset_mag: float,
+    ) -> tuple[dict[str, float], str]:
+        """Direct-angle PD; cart return is deferred until the payload is quiet."""
+        ret = self._cart_return_command(angle_deg, rate_deg_s, cart_offset, cart_offset_mag)
+        if ret is not None:
+            return ret
 
         if cart_offset_mag >= self.args.max_cart_offset_mm:
             # Stop increasing excursion, but do not reverse aggressively into a swing.
@@ -705,12 +720,30 @@ class PayloadStabilizer(Node):
     def _lqg_command(
         self,
         angle_deg: dict[str, float],
-        _rate_deg_s: dict[str, float],
+        rate_deg_s: dict[str, float],
         cart_offset: dict[str, float],
         cart_offset_mag: float,
     ) -> tuple[dict[str, float], str]:
+        ret = self._cart_return_command(angle_deg, rate_deg_s, cart_offset, cart_offset_mag)
+        if ret is not None:
+            # Keep the Kalman state in step with the cart during the return, so
+            # LQG takes over cleanly if the payload starts swinging again.
+            self._lqg_update(angle_deg, cart_offset, ret[0])
+            return ret
         if cart_offset_mag >= self.args.max_cart_offset_mm:
             return {'x': 0.0, 'y': 0.0}, 'cart_offset_hold'
+        cmd = self._lqg_update(angle_deg, cart_offset, None)
+        return self._limit_vector(cmd, self.args.max_vel_mm_s), 'lqg'
+
+    def _lqg_update(
+        self,
+        angle_deg: dict[str, float],
+        cart_offset: dict[str, float],
+        applied_mm_s: dict[str, float] | None,
+    ) -> dict[str, float]:
+        """One Kalman step per axis. With applied_mm_s=None the next input is the
+        LQR law -K x; otherwise the given command (e.g. the cart return) is
+        recorded as the input so the estimate follows what the cart really does."""
         cmd = {'x': 0.0, 'y': 0.0}
         for axis in self.active_axes:
             f = self._lqg[axis]
@@ -725,9 +758,12 @@ class PayloadStabilizer(Node):
             gain = np.linalg.solve(innovation_cov, f['C'] @ p_pred).T
             f['x'] = x_pred + gain @ (measurement - f['C'] @ x_pred)
             f['P'] = (np.eye(4) - gain @ f['C']) @ p_pred
-            f['u'] = -f['K'] @ f['x']
+            if applied_mm_s is None:
+                f['u'] = -f['K'] @ f['x']
+            else:
+                f['u'] = np.array([[applied_mm_s.get(axis, 0.0) / 1000.0]])
             cmd[axis] = float(f['u'][0, 0]) * 1000.0
-        return self._limit_vector(cmd, self.args.max_vel_mm_s), 'lqg'
+        return cmd
 
     def _slew_limit_command(self, cmd: dict[str, float], now: float) -> dict[str, float]:
         if self._last_control_wall is None:

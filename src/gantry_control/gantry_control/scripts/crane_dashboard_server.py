@@ -1267,6 +1267,7 @@ class CraneDashboardServer(Node):
             f'cd {shlex.quote(str(ws))}\n'
             'source install/setup.bash\n'
             'ros2 run gantry_control payload_stabilizer.py --controller lqg --model-zeta 0.0036 '
+            '--return-cart-after-settle --final-cart-tolerance-mm 1 --timeout-s 15 '
             '--rate-hz 200 '
             f'--log-csv {shlex.quote(str(csv_path))}'
         )
