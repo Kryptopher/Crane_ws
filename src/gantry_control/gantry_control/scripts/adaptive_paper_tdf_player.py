@@ -72,14 +72,17 @@ from nonzero_ic_shaper import (
     ActuationDelayModel,
     FreeSwingFrequencyEstimate,
     NonzeroIcFiveSwitchShaper,
+    NonzeroIcThreePulseShaper,
     NonzeroIcThreeSegmentReversal,
     RobustNonzeroIcShaper,
     correct_finite_amplitude_frequency,
     delay_compensated_profile_events,
     estimate_free_swing_frequency,
     fit_free_swing_at_fixed_frequency,
+    phase_locked_activation_time,
     solve_nonzero_ic_shaper,
     solve_nonzero_ic_five_switch,
+    solve_nonzero_ic_three_pulse_robust,
     solve_nonzero_ic_three_segment_reversal,
     solve_robust_nonzero_ic_shaper,
 )
@@ -132,6 +135,7 @@ def fixed_model_delay_s(args) -> float:
         return math.inf if omega_n <= 0.0 else 2.0 * math.pi / omega_n
     if getattr(args, 'nonzero_ic_five_switch', False):
         return float(args.nonzero_ic_five_switch_delay_s)
+    # The professor's robust three-pulse shaper shares the two-switch delay.
     return float(args.nonzero_ic_two_switch_delay_s)
 
 
@@ -140,6 +144,7 @@ def is_fixed_model_nzic(args) -> bool:
         bool(
             getattr(args, 'nonzero_ic_five_switch', False)
             or getattr(args, 'nonzero_ic_two_switch_professor', False)
+            or getattr(args, 'nonzero_ic_three_pulse_professor', False)
             or getattr(args, 'nonzero_ic_three_segment_reversal', False)
         )
         and not args.nonzero_ic_adaptive_frequency
@@ -164,6 +169,11 @@ def closer_timed_payload_observation(
     if current is None or abs(candidate.offset_ms) < abs(current.offset_ms):
         return candidate
     return current
+
+
+def direct_fit_decay_rate(args, omega_rad_s: float) -> float:
+    """Known swing decay rate sigma = zeta*omega for the direct-state fit (0 = undamped)."""
+    return max(0.0, float(getattr(args, 'nonzero_ic_direct_fit_zeta', 0.0))) * float(omega_rad_s)
 
 
 class NonzeroIcNotReady(ValueError):
@@ -488,6 +498,10 @@ class AdaptivePaperTdfPlayer(Node):
         self.nonzero_ic_three_segment_solution: (
             NonzeroIcThreeSegmentReversal | None
         ) = None
+        self.nonzero_ic_three_pulse_solution: (
+            NonzeroIcThreePulseShaper | None
+        ) = None
+        self._three_pulse_cache: dict = {}
         self.nonzero_ic_profile_events: tuple[tuple[float, float], ...] | None = None
         self.nonzero_ic_swing_samples: list[tuple[float, float]] = []
         self.nonzero_ic_angle_samples: list[tuple[float, float]] = []
@@ -756,6 +770,8 @@ class AdaptivePaperTdfPlayer(Node):
                 if args.nonzero_ic_three_segment_reversal else
                 'exact fixed-phase five-switch'
                 if args.nonzero_ic_five_switch else
+                "professor's robust three-pulse (numerical, smallest T2)"
+                if getattr(args, 'nonzero_ic_three_pulse_professor', False) else
                 'exact professor two-switch'
                 if args.nonzero_ic_two_switch_professor else
                 'robust specified-insensitivity'
@@ -778,7 +794,10 @@ class AdaptivePaperTdfPlayer(Node):
                 + (
                     'After the gate passes, the requested target state is '
                     'used exactly by the solver. '
-                    if args.nonzero_ic_direct_use_target_state else ''
+                    if args.nonzero_ic_direct_use_target_state else
+                    'After the gate passes, the solver is given x0=0 and v0=0 '
+                    '(zero-IC baseline, the ZV shaper). '
+                    if args.nonzero_ic_design_zero_ic else ''
                 )
                 + (
                     'The complete staircase is loaded atomically for a short '
@@ -1005,6 +1024,11 @@ class AdaptivePaperTdfPlayer(Node):
             'nonzero_ic_five_switch_minimum_gain',
             'nonzero_ic_five_switch_maximum_gain',
             'nonzero_ic_five_switch_derivative_condition_error',
+            'nonzero_ic_three_pulse_enabled',
+            'nonzero_ic_three_pulse_impulse_times_s',
+            'nonzero_ic_three_pulse_amplitudes',
+            'nonzero_ic_three_pulse_shortest_segment_s',
+            'nonzero_ic_three_pulse_candidate_count',
             'nonzero_ic_three_segment_reversal_enabled',
             'nonzero_ic_three_segment_duration_s',
             'nonzero_ic_three_segment_velocities_mm_s',
@@ -1390,6 +1414,17 @@ class AdaptivePaperTdfPlayer(Node):
                     'MOTION_START received; beginning bounded positive-axis '
                     f'swing-up to {self.args.excite_target_angle_deg:.1f}deg; '
                     f'anchor={self.excite_start_cart_q_mm:.1f}mm.')
+            elif getattr(self.args, 'nonzero_ic_direct_state_start', False):
+                # Zero-IC baseline from rest: go straight to the live-state
+                # gate. The minimum wait lets the enable transient settle
+                # before the controller-timed profile is armed.
+                self.phase = 'wait_peak'
+                self.id_hold_start_wall = None
+                self.nonzero_ic_direct_state_wait_start_wall = self.run_start_wall
+                self.get_logger().info(
+                    'MOTION_START received; no swing-up. Holding zero until '
+                    'the live payload state reaches the requested '
+                    'command-start state.')
             else:
                 self.phase = (
                     'wait_peak' if getattr(self.args, 'nonzero_ic_robust', False)
@@ -2734,6 +2769,26 @@ class AdaptivePaperTdfPlayer(Node):
             float(relative_velocity_mm_s) + cart_velocity_mm_s,
         )
 
+    def _solve_three_pulse(
+        self, swing_mm: float, velocity_mm_s: float, omega_n: float,
+        initial_delay_s: float,
+    ) -> NonzeroIcThreePulseShaper:
+        """Professor's robust three-pulse solution, cached by its inputs.
+
+        With --nonzero-ic-direct-use-target-state the inputs are the fixed
+        target, so the multistart solve runs once (pre-warmed at start-up)
+        and the gate-to-command path only does a dictionary lookup.
+        """
+        key = tuple(round(float(value), 9) for value in (
+            swing_mm, velocity_mm_s, self.vmax_abs_mm_s, omega_n, self.tf,
+            initial_delay_s))
+        cached = self._three_pulse_cache.get(key)
+        if cached is None:
+            cached = solve_three_pulse_from_args(
+                self.args, swing_mm, velocity_mm_s, omega_n, initial_delay_s)
+            self._three_pulse_cache[key] = cached
+        return cached
+
     def _maybe_capture_nonzero_ic_id_start(self, now: float) -> bool:
         """Latch the paper's t0 state at a confirmed position peak."""
         if (
@@ -2855,6 +2910,73 @@ class AdaptivePaperTdfPlayer(Node):
                 f'{self.nonzero_ic_id_start_peak_confirmation_delay_ms:.1f}ms; '
                 f'beginning fixed {self.args.tau:.3f}s free-swing ID window')
 
+    def _phase_locked_activation_wall(
+        self, sample_age_ms: float | None, actuation_lead_s: float,
+    ) -> float:
+        """Activation wall time at which the fitted swing crosses the target phase.
+
+        The box gate fires on the first 10 ms callback whose projected state
+        lands inside the tolerance window, so it fires systematically on the
+        entry side of the window (about half a callback early). This instead
+        fits the same fixed-frequency swing, solves for the exact time of the
+        target-phase crossing and schedules the activation there, accepting it
+        only when the swing amplitude is within the amplitude tolerance and the
+        crossing is within the lock window after the earliest possible start
+        (which keeps the model projection short).
+        """
+        if self.latest_payload_time is None or sample_age_ms is None:
+            raise NonzeroIcNotReady(
+                'phase lock needs a timestamped payload sample')
+        fit_omega = (
+            self.args.excite_omega_rad_s
+            if self.args.excite_omega_rad_s > 0.0
+            else self.args.nonzero_ic_omega_rad_s)
+        fit_after = (
+            self.latest_payload_time - self.args.nonzero_ic_direct_fit_window_s)
+        fit_samples = [
+            sample for sample in self.nonzero_ic_swing_samples
+            if sample[0] >= fit_after
+        ]
+        try:
+            direct_fit = fit_free_swing_at_fixed_frequency(
+                fit_samples, fit_omega, direct_fit_decay_rate(self.args, fit_omega))
+        except ValueError as exc:
+            raise NonzeroIcNotReady(str(exc)) from exc
+        swing_mm, velocity_mm_s = direct_fit.oscillation_state_at(
+            self.latest_payload_time)
+        now = time.monotonic()
+        earliest = now + self.args.timed_profile_lead_s + actuation_lead_s
+        activation, amplitude_mm, target_amplitude_mm = (
+            phase_locked_activation_time(
+                swing_mm=self.direction * swing_mm,
+                velocity_mm_s=self.direction * velocity_mm_s,
+                sample_time_s=now - 1.0e-3 * float(sample_age_ms),
+                omega_rad_s=fit_omega,
+                target_swing_mm=self.args.nonzero_ic_direct_target_swing_mm,
+                target_velocity_mm_s=(
+                    self.args.nonzero_ic_direct_target_velocity_mm_s),
+                earliest_time_s=earliest,
+                decay_rate_1_s=direct_fit_decay_rate(self.args, fit_omega),
+            ))
+        amplitude_error_mm = amplitude_mm - target_amplitude_mm
+        if abs(amplitude_error_mm) > (
+            self.args.nonzero_ic_direct_amplitude_tolerance_mm
+        ):
+            raise NonzeroIcNotReady(
+                'waiting for phase-lock swing amplitude: '
+                f'A={amplitude_mm:.2f}mm (target {target_amplitude_mm:.2f}'
+                f'+/-{self.args.nonzero_ic_direct_amplitude_tolerance_mm:.2f})')
+        if activation - earliest > self.args.nonzero_ic_direct_phase_lock_window_s:
+            raise NonzeroIcNotReady(
+                'waiting for phase-lock target crossing: '
+                f'{activation - earliest:.3f}s after the earliest start')
+        self.get_logger().info(
+            'Phase lock: target crossing in '
+            f'{activation - now:.3f}s, swing amplitude {amplitude_mm:.2f}mm '
+            f'(target {target_amplitude_mm:.2f}mm, error '
+            f'{amplitude_error_mm:+.2f}mm)')
+        return activation
+
     def _configure_nonzero_ic_schedule(
         self, state_capture_wall_override: float | None = None
     ) -> float:
@@ -2963,7 +3085,8 @@ class AdaptivePaperTdfPlayer(Node):
             ]
             try:
                 direct_fit = fit_free_swing_at_fixed_frequency(
-                    fit_samples, fit_omega)
+                    fit_samples, fit_omega,
+                    direct_fit_decay_rate(self.args, fit_omega))
             except ValueError as exc:
                 raise NonzeroIcNotReady(str(exc)) from exc
             fitted_swing_mm, fitted_relative_velocity_mm_s = (
@@ -3094,12 +3217,20 @@ class AdaptivePaperTdfPlayer(Node):
                 phase = projection_omega * projection_s
                 cosine = math.cos(phase)
                 sine = math.sin(phase)
-                projected_swing_mm = (
-                    world_swing_mm * cosine
-                    + relative_velocity_mm_s * sine / projection_omega)
-                projected_relative_velocity_mm_s = (
-                    -projection_omega * world_swing_mm * sine
-                    + relative_velocity_mm_s * cosine)
+                # Free swing exp(-sigma t)(a cos + b sin); sigma = 0 is the
+                # original undamped rotation.
+                sigma = direct_fit_decay_rate(self.args, projection_omega)
+                envelope = math.exp(-sigma * projection_s)
+                quadrature_mm = (
+                    relative_velocity_mm_s + sigma * world_swing_mm
+                ) / projection_omega
+                oscillation_mm = (
+                    world_swing_mm * cosine + quadrature_mm * sine)
+                projected_swing_mm = envelope * oscillation_mm
+                projected_relative_velocity_mm_s = envelope * (
+                    projection_omega * (
+                        -world_swing_mm * sine + quadrature_mm * cosine)
+                    - sigma * oscillation_mm)
                 world_swing_mm = projected_swing_mm
                 world_payload_velocity_mm_s = (
                     projected_relative_velocity_mm_s
@@ -3169,6 +3300,15 @@ class AdaptivePaperTdfPlayer(Node):
                 world_swing_mm = self.direction * signed_swing_mm
                 world_payload_velocity_mm_s = (
                     self.direction * signed_payload_velocity_mm_s)
+            elif getattr(self.args, 'nonzero_ic_design_zero_ic', False):
+                # Zero-IC baseline: the same live gate decides when to start,
+                # but the shaper is designed as if the payload were at rest.
+                # The measured state stays in the predicted command-start
+                # diagnostic above.
+                signed_swing_mm = 0.0
+                signed_payload_velocity_mm_s = 0.0
+                world_swing_mm = 0.0
+                world_payload_velocity_mm_s = 0.0
         if (
             self.args.nonzero_ic_start_at_peak
             and (self.args.nonzero_ic_robust or self.nonzero_ic_id_start_wall is None)
@@ -3250,6 +3390,7 @@ class AdaptivePaperTdfPlayer(Node):
         )
         robust_solution: RobustNonzeroIcShaper | None = None
         five_switch_solution: NonzeroIcFiveSwitchShaper | None = None
+        three_pulse_solution: NonzeroIcThreePulseShaper | None = None
         three_segment_solution: NonzeroIcThreeSegmentReversal | None = None
         try:
             if getattr(
@@ -3283,6 +3424,25 @@ class AdaptivePaperTdfPlayer(Node):
                 )
                 terminal_velocity_residual_mm_s = (
                     three_segment_solution.terminal_velocity_residual_mm_s
+                )
+            elif getattr(
+                self.args, 'nonzero_ic_three_pulse_professor', False
+            ):
+                three_pulse_solution = self._solve_three_pulse(
+                    signed_swing_mm, signed_payload_velocity_mm_s,
+                    omega_n, initial_delay_s)
+                solution = None
+                positive_profile_events = tuple(
+                    (time_s, gain * self.vmax_abs_mm_s)
+                    for time_s, gain in three_pulse_solution.gain_events()
+                )
+                schedule_tail_s = three_pulse_solution.tail_s
+                schedule_amplitudes = three_pulse_solution.amplitudes
+                terminal_position_residual_mm = (
+                    three_pulse_solution.terminal_position_residual_mm
+                )
+                terminal_velocity_residual_mm_s = (
+                    three_pulse_solution.terminal_velocity_residual_mm_s
                 )
             elif getattr(
                 self.args, 'nonzero_ic_five_switch', False
@@ -3469,6 +3629,7 @@ class AdaptivePaperTdfPlayer(Node):
         self.nonzero_ic_used_omega_rad_s = omega_n
         self.nonzero_ic_robust_solution = robust_solution
         self.nonzero_ic_five_switch_solution = five_switch_solution
+        self.nonzero_ic_three_pulse_solution = three_pulse_solution
         self.nonzero_ic_three_segment_solution = three_segment_solution
         self.nonzero_ic_profile_events = positive_profile_events
         self.initial_velocity_mm_s = (
@@ -3485,10 +3646,14 @@ class AdaptivePaperTdfPlayer(Node):
         )
         if five_switch_solution is not None:
             source_base = 'nonzero_ic_five_switch'
+        elif three_pulse_solution is not None:
+            source_base = 'nonzero_ic_three_pulse_professor'
         elif three_segment_solution is not None:
             source_base = 'nonzero_ic_three_segment_reversal'
         elif getattr(self.args, 'nonzero_ic_two_switch_professor', False):
             source_base = 'nonzero_ic_two_switch_professor'
+            if getattr(self.args, 'nonzero_ic_design_zero_ic', False):
+                source_base += '_zero_ic_design'
         elif robust_solution is not None:
             source_base += (
                 f'_robust_band_{robust_solution.frequency_band_fraction:.4f}'
@@ -3559,6 +3724,19 @@ class AdaptivePaperTdfPlayer(Node):
                 f'{five_switch_solution.derivative_condition_error:.3e}, '
             )
         )
+        three_pulse_log = (
+            ''
+            if three_pulse_solution is None
+            else (
+                'nonzero_ic_three_pulse_professor=numerical_smallest_T2, '
+                f'amplitudes={three_pulse_solution.amplitudes}, '
+                f'impulse_times={three_pulse_solution.impulse_times_s}s, '
+                f'shortest_segment={three_pulse_solution.shortest_segment_s:.3f}s, '
+                f'candidates={three_pulse_solution.candidate_count}, '
+                f'derivative_error='
+                f'{three_pulse_solution.derivative_condition_error:.3e}, '
+            )
+        )
         three_segment_log = (
             ''
             if three_segment_solution is None
@@ -3584,6 +3762,8 @@ class AdaptivePaperTdfPlayer(Node):
                 if three_segment_solution is not None else
                 'LOCKED nonzero_ic_five_switch: '
                 if five_switch_solution is not None else
+                'LOCKED nonzero_ic_three_pulse_professor: '
+                if three_pulse_solution is not None else
                 'LOCKED robust nonzero-IC shaper at forward-only profile start: '
                 if robust_solution is not None else
                 'LOCKED nonzero-IC shaper at forward-only profile start: '
@@ -3599,6 +3779,7 @@ class AdaptivePaperTdfPlayer(Node):
             f'scale={self.args.nonzero_ic_shaper_frequency_scale:.6f}), '
             + robust_log
             + five_switch_log
+            + three_pulse_log
             + three_segment_log
             + f'tail={schedule_tail_s:.6f}s, '
             f'initial_delay_tau={initial_delay_s:.6f}s, '
@@ -4187,6 +4368,14 @@ class AdaptivePaperTdfPlayer(Node):
                             + actuation_lead_s)
                         start_description = (
                             'short-lead projected live payload state')
+                        if getattr(
+                            self.args, 'nonzero_ic_direct_phase_lock', False
+                        ):
+                            physical_activation_wall = (
+                                self._phase_locked_activation_wall(
+                                    timestamped_age_ms, actuation_lead_s))
+                            start_description = (
+                                'phase-locked target crossing')
                     elif getattr(self.args, 'nonzero_ic_robust', False):
                         # The robust project retains its existing future-peak
                         # behavior and is intentionally separate from this
@@ -5435,6 +5624,7 @@ class AdaptivePaperTdfPlayer(Node):
         sched = self.schedule
         robust = self.nonzero_ic_robust_solution
         five_switch = self.nonzero_ic_five_switch_solution
+        three_pulse = getattr(self, 'nonzero_ic_three_pulse_solution', None)
         three_segment = self.nonzero_ic_three_segment_solution
         source = (
             'pulse'
@@ -5623,6 +5813,17 @@ class AdaptivePaperTdfPlayer(Node):
                 '' if five_switch is None
                 else five_switch.derivative_condition_error
             ),
+            int(three_pulse is not None),
+            (
+                '' if three_pulse is None else ';'.join(
+                    f'{value:.12g}' for value in three_pulse.impulse_times_s)
+            ),
+            (
+                '' if three_pulse is None else ';'.join(
+                    f'{value:.12g}' for value in three_pulse.amplitudes)
+            ),
+            '' if three_pulse is None else three_pulse.shortest_segment_s,
+            '' if three_pulse is None else three_pulse.candidate_count,
             int(three_segment is not None),
             (
                 '' if three_segment is None
@@ -6279,6 +6480,31 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        '--nonzero-ic-three-pulse-professor',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use the professor's robust three-pulse NZIC shaper: three "
+            'rectangular pulses at 0, T1, T2 with zero residual, zero '
+            'first-order frequency sensitivity and unity gain, solved '
+            'numerically. The admissible solution (all A_k >= 0, segments '
+            '>= --nonzero-ic-three-pulse-min-segment-s) with the smallest T2 '
+            'is used (default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-three-pulse-min-segment-s',
+        type=float,
+        default=0.4,
+        help='Shortest allowed constant-velocity segment for the three-pulse shaper (default: 0.4).',
+    )
+    parser.add_argument(
+        '--nonzero-ic-three-pulse-max-t2-periods',
+        type=float,
+        default=4.0,
+        help='Largest allowed T2, in design periods, for the three-pulse shaper (default: 4).',
+    )
+    parser.add_argument(
         '--nonzero-ic-two-switch-professor',
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -6388,6 +6614,45 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        '--nonzero-ic-direct-phase-lock',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'Schedule the controller-timed start at the exact time the fitted '
+            'swing crosses the target phase, instead of on the first callback '
+            'whose projected state enters the tolerance box. Fires only when '
+            'the swing amplitude is within --nonzero-ic-direct-amplitude-'
+            'tolerance-mm of the target amplitude. The box check still runs '
+            'as a sanity check (default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-amplitude-tolerance-mm',
+        type=float,
+        default=1.0,
+        help='Swing amplitude tolerance for the phase-locked direct gate.',
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-phase-lock-window-s',
+        type=float,
+        default=0.03,
+        help=(
+            'Accept a phase-locked crossing only if it lies at most this long '
+            'after the earliest possible start, so the projection stays short.'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-direct-fit-zeta',
+        type=float,
+        default=0.0,
+        help=(
+            'Known damping ratio of the free swing used by the direct-state '
+            'gate fit and its short projection to the start instant (the '
+            'shaper design is unaffected). 0 keeps the undamped fit '
+            '(default: 0).'
+        ),
+    )
+    parser.add_argument(
         '--nonzero-ic-direct-use-target-state',
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -6396,6 +6661,20 @@ def parse_args():
             'the requested target displacement and velocity exactly as the '
             'solver IC. Requires controller-timed direct-state execution '
             '(default: disabled).'
+        ),
+    )
+    parser.add_argument(
+        '--nonzero-ic-design-zero-ic',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            'Zero-IC baseline for direct-state trials. The trolley still '
+            'waits for the requested live command-start state, but the '
+            'shaper is then designed with x0=0 and v0=0, which gives the '
+            'undamped ZV shaper (A0=A1=0.5, Ts=pi/omega). The measured state '
+            'is kept as the predicted command-start diagnostic. Requires '
+            '--nonzero-ic-direct-state-start with '
+            '--nonzero-ic-two-switch-professor (default: disabled).'
         ),
     )
     parser.add_argument(
@@ -6606,6 +6885,19 @@ def parse_args():
         action='store_false',
         help='Require an adaptive estimate; abort the STREAM if none is available by estimate-deadline.')
     parser.add_argument('--residual-window', type=float, default=10.0)
+    parser.add_argument(
+        '--preflight',
+        choices=('off', 'warn', 'strict'),
+        default='warn',
+        help=(
+            'Check the run environment before starting: gantry_controller and '
+            'encoder_serial_node at real-time priority, encoder rope_length_m equal '
+            'to --robust-rope-length-m (nonzero-ic profile), encoder sample rate, and '
+            'that the move stays inside the workspace from the current position. '
+            'warn logs problems; strict refuses to start. The result is saved as '
+            '<csv stem>_meta.json either way, unless off (default: warn).'
+        ),
+    )
     parser.add_argument('--log-csv', default='')
     parser.add_argument(
         '--run-output-dir',
@@ -6881,10 +7173,46 @@ def check_args(args) -> bool:
             file=sys.stderr,
         )
         return False
+    if (
+        args.nonzero_ic_three_pulse_professor
+        and args.profile != 'nonzero-ic'
+    ):
+        print(
+            'Refusing: --nonzero-ic-three-pulse-professor only applies to '
+            '--profile nonzero-ic',
+            file=sys.stderr,
+        )
+        return False
+    if args.nonzero_ic_three_pulse_professor and (
+        not math.isfinite(args.nonzero_ic_three_pulse_min_segment_s)
+        or args.nonzero_ic_three_pulse_min_segment_s < 0.0
+        or not math.isfinite(args.nonzero_ic_three_pulse_max_t2_periods)
+        or args.nonzero_ic_three_pulse_max_t2_periods <= 0.0
+    ):
+        print(
+            'Refusing: three-pulse minimum segment must be >= 0 and the T2 '
+            'limit positive',
+            file=sys.stderr,
+        )
+        return False
+    if args.nonzero_ic_three_pulse_professor and (
+        not args.nonzero_ic_direct_state_start
+        or not args.nonzero_ic_direct_use_target_state
+    ):
+        # The numerical solve takes ~0.2 s, longer than the timed-profile lead,
+        # so it must be precomputed for a fixed target state.
+        print(
+            'Refusing: --nonzero-ic-three-pulse-professor requires '
+            '--nonzero-ic-direct-state-start with '
+            '--nonzero-ic-direct-use-target-state',
+            file=sys.stderr,
+        )
+        return False
     if sum((
         bool(args.nonzero_ic_three_segment_reversal),
         bool(args.nonzero_ic_five_switch),
         bool(args.nonzero_ic_two_switch_professor),
+        bool(args.nonzero_ic_three_pulse_professor),
         bool(args.nonzero_ic_robust),
     )) > 1:
         print(
@@ -6916,8 +7244,9 @@ def check_args(args) -> bool:
     if direct_state_start and not fixed_five_switch:
         print(
             'Refusing: --nonzero-ic-direct-state-start requires a fixed-'
-            'frequency --nonzero-ic-five-switch or '
-            '--nonzero-ic-two-switch-professor experiment',
+            'frequency --nonzero-ic-five-switch, '
+            '--nonzero-ic-two-switch-professor or '
+            '--nonzero-ic-three-pulse-professor experiment',
             file=sys.stderr,
         )
         return False
@@ -6928,6 +7257,45 @@ def check_args(args) -> bool:
             'Refusing: --nonzero-ic-direct-use-target-state requires '
             '--nonzero-ic-direct-state-start with '
             '--controller-timed-profile',
+            file=sys.stderr,
+        )
+        return False
+    if (
+        not math.isfinite(args.nonzero_ic_direct_fit_zeta)
+        or not 0.0 <= args.nonzero_ic_direct_fit_zeta < 0.2
+    ):
+        print(
+            'Refusing: --nonzero-ic-direct-fit-zeta must be in [0, 0.2)',
+            file=sys.stderr,
+        )
+        return False
+    if args.nonzero_ic_direct_phase_lock and (
+        not direct_state_start
+        or not args.controller_timed_profile
+        or args.nonzero_ic_direct_fit_window_s <= 0.0
+        or not math.isfinite(args.nonzero_ic_direct_amplitude_tolerance_mm)
+        or args.nonzero_ic_direct_amplitude_tolerance_mm <= 0.0
+        or not math.isfinite(args.nonzero_ic_direct_phase_lock_window_s)
+        or args.nonzero_ic_direct_phase_lock_window_s <= 0.0
+    ):
+        print(
+            'Refusing: --nonzero-ic-direct-phase-lock requires '
+            '--nonzero-ic-direct-state-start, --controller-timed-profile, a '
+            'positive --nonzero-ic-direct-fit-window-s and positive amplitude '
+            'tolerance and lock window',
+            file=sys.stderr,
+        )
+        return False
+    if args.nonzero_ic_design_zero_ic and (
+        not direct_state_start
+        or not args.nonzero_ic_two_switch_professor
+        or args.nonzero_ic_direct_use_target_state
+    ):
+        print(
+            'Refusing: --nonzero-ic-design-zero-ic requires '
+            '--nonzero-ic-direct-state-start with '
+            '--nonzero-ic-two-switch-professor, and cannot be combined with '
+            '--nonzero-ic-direct-use-target-state',
             file=sys.stderr,
         )
         return False
@@ -7010,7 +7378,9 @@ def check_args(args) -> bool:
     )
     if fixed_five_switch and direct_state_start and (
         args.nonzero_ic_omega_rad_s <= 0.0
-        or not args.excite
+        # Without swing-up the payload is at rest, which is only meaningful
+        # for the zero-IC (ZV) baseline.
+        or (not args.excite and not args.nonzero_ic_design_zero_ic)
         or args.nonzero_ic_start_at_peak
         or not math.isclose(selected_fixed_delay_s, 0.0, abs_tol=1.0e-12)
     ):
@@ -7296,6 +7666,7 @@ def check_args(args) -> bool:
             or
             args.nonzero_ic_five_switch
             or args.nonzero_ic_two_switch_professor
+            or args.nonzero_ic_three_pulse_professor
         )
         and args.timed_profile_delay_compensation
     ):
@@ -7547,14 +7918,135 @@ def check_args(args) -> bool:
     return True
 
 
+def run_preflight(args):
+    """Environment snapshot and problems, from a temporary node, before any motion."""
+    from run_environment import collect, probe_ros, problems
+    env = collect()
+    probe = rclpy.create_node('adaptive_paper_tdf_preflight')
+    try:
+        env.update(probe_ros(probe, axis=args.axis, payload_topic=args.payload_topic))
+    finally:
+        probe.destroy_node()
+    direction = 1.0 if args.vmax_mm_s >= 0.0 else -1.0
+    workspace = (
+        args.workspace_min_mm + args.workspace_margin_mm,
+        args.workspace_max_mm - args.workspace_margin_mm,
+        direction * abs(args.target_distance_mm),
+    )
+    expected_rope = (
+        args.robust_rope_length_m if args.profile == 'nonzero-ic' else None)
+    return env, problems(env, expected_rope_length_m=expected_rope, workspace=workspace)
+
+
+def write_run_meta(csv_path, args, env, issues):
+    import json
+    meta = {
+        'argv': sys.argv,
+        'args': {k: v for k, v in vars(args).items()},
+        'preflight_mode': args.preflight,
+        'preflight_issues': issues,
+        'environment': env,
+    }
+    path = Path(csv_path).with_name(Path(csv_path).stem + '_meta.json')
+    path.write_text(json.dumps(meta, indent=1, default=str))
+    return path
+
+
+def solve_three_pulse_from_args(
+    args, swing_mm: float, velocity_mm_s: float, omega_n: float,
+    initial_delay_s: float = 0.0,
+):
+    vmax = abs(float(args.vmax_mm_s))
+    return solve_nonzero_ic_three_pulse_robust(
+        initial_swing_mm=swing_mm,
+        initial_payload_velocity_mm_s=velocity_mm_s,
+        maximum_speed_mm_s=vmax,
+        omega_n_rad_s=omega_n,
+        move_duration_s=float(args.target_distance_mm) / vmax,
+        initial_delay_s=initial_delay_s,
+        minimum_segment_s=args.nonzero_ic_three_pulse_min_segment_s,
+        maximum_final_delay_periods=args.nonzero_ic_three_pulse_max_t2_periods,
+    )
+
+
+def precheck_three_pulse(args):
+    """Solve the fixed-target three-pulse design before any hardware moves.
+
+    Returns the solution, None when it does not apply, or raises ValueError.
+    """
+    if not (
+        getattr(args, 'nonzero_ic_three_pulse_professor', False)
+        and args.nonzero_ic_direct_state_start
+        and args.nonzero_ic_direct_use_target_state
+    ):
+        return None
+    return solve_three_pulse_from_args(
+        args, args.nonzero_ic_direct_target_swing_mm,
+        args.nonzero_ic_direct_target_velocity_mm_s,
+        three_pulse_design_omega(args), 0.0)
+
+
+def three_pulse_design_omega(args) -> float:
+    """The omega the schedule path will design with (fixed-model, no fit)."""
+    return select_nonzero_ic_shaper_frequency(
+        float(args.nonzero_ic_omega_rad_s),
+        args.nonzero_ic_shaper_frequency_scale,
+        args.nonzero_ic_shaper_omega_rad_s,
+    )
+
+
 def main():
     args = parse_args()
     if not check_args(args):
         return 1
+    try:
+        three_pulse_design = precheck_three_pulse(args)
+    except ValueError as exc:
+        print(f'Refusing: robust three-pulse design failed: {exc}', file=sys.stderr)
+        return 1
+    if three_pulse_design is not None:
+        vmax = abs(float(args.vmax_mm_s))
+        print(
+            '[three-pulse] design: A='
+            + ', '.join(f'{a:.4f}' for a in three_pulse_design.amplitudes)
+            + ' T=' + ', '.join(f'{t:.4f}' for t in three_pulse_design.impulse_times_s)
+            + f' s, speeds '
+            + ' -> '.join(f'{g * vmax:.0f}' for _, g in three_pulse_design.gain_events())
+            + f' mm/s, shortest segment {three_pulse_design.shortest_segment_s:.3f} s, '
+            f'duration {three_pulse_design.duration_s:.3f} s',
+            file=sys.stderr)
     rclpy.init()
     node = None
+    env, issues = None, []
+    if args.preflight != 'off':
+        try:
+            env, issues = run_preflight(args)
+        except Exception as exc:  # the check must never be the reason a run fails
+            issues = [f'preflight check failed: {exc}']
+        for issue in issues:
+            print(f'[preflight] {issue}', file=sys.stderr)
+        if issues and args.preflight == 'strict':
+            print('[preflight] refusing to start (--preflight strict)', file=sys.stderr)
+            if rclpy.ok():
+                rclpy.shutdown()
+            return 1
+        if not issues:
+            print('[preflight] ok: real-time priority, rope length, encoder rate, workspace',
+                  file=sys.stderr)
     try:
         node = AdaptivePaperTdfPlayer(args)
+        if three_pulse_design is not None:
+            node._three_pulse_cache[tuple(round(float(value), 9) for value in (
+                args.nonzero_ic_direct_target_swing_mm,
+                args.nonzero_ic_direct_target_velocity_mm_s,
+                node.vmax_abs_mm_s, three_pulse_design_omega(args), node.tf,
+                0.0))] = three_pulse_design
+        if args.preflight != 'off' and getattr(node, 'csv_path', None) is not None:
+            try:
+                meta_path = write_run_meta(node.csv_path, args, env, issues)
+                node.get_logger().info(f'Run metadata: {meta_path}')
+            except Exception as exc:
+                node.get_logger().warn(f'Could not write run metadata: {exc}')
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)
     except KeyboardInterrupt:

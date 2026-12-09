@@ -106,6 +106,7 @@ install(PROGRAMS
 
 install(FILES
   scripts/nonzero_ic_shaper.py
+  scripts/run_environment.py
   scripts/nonzero_ic_exciter.py
   scripts/zv_jog_shaper.py
   DESTINATION lib/${PROJECT_NAME}

@@ -1,0 +1,165 @@
+# face_config.yaml — Phase 1 single-face tracker configuration
+#
+# ─── TAG SIZE (this is a DETECTION constant, not a ruler measurement) ─────────
+# For tagStandard41h12 the corners pupil_apriltags reports sit at the INNER
+# black border, well inside the outer black edge you can measure with a ruler.
+# So tag_size_m here is the *effective detected-square* size, which is smaller
+# than the printed black square (≈21 mm vs 38 mm outer-black for these tags).
+#
+# Do NOT hand-measure this.  Calibrate it from observation:
+#   1. python calibrate_face_layout.py --known-dist 1 2 <real_mm>
+#      (give a real centre-to-centre distance between two tags, ruler-measured)
+#   2. Paste the emitted tag_size_m and center_mm below.
+# The value below was calibrated against a measured 57 mm tag1↔tag2 spacing.
+# ─────────────────────────────────────────────────────────────────────────────
+
+tag_family: tagStandard41h12
+tag_size_m: 0.0213   # calibrated effective detected-square (≈21.3 mm)
+
+# ─── CAMERA ───────────────────────────────────────────────────────────────────
+camera:
+  ip: ""            # Empty = auto-discover OAK-D.  Set e.g. "192.168.0.153" for fixed IP.
+  socket: CAM_B     # OAK-D camera socket (CAM_A / CAM_B / CAM_C)
+  detect_width: 640
+  detect_height: 400
+  detect_fps: 60
+  quad_decimate: 1.5    # Detection speed vs accuracy.  1.0 = slowest/best, 2.0 = faster.
+  nthreads: 4
+  decision_margin_min: 15.0  # Reject weak detections (range 0–100; raise if false detections)
+
+# ─── FACE LAYOUT ──────────────────────────────────────────────────────────────
+# Face-local coordinate frame:
+#   Origin : geometric center of the face (100 mm × 100 mm face)
+#   +X     : right (when looking at the face from the camera)
+#   +Y     : up
+#   Z = 0  : the face is flat (all tags coplanar)
+#
+# HOW TO FIND TAG IDs:
+#   Run:  python phase1_tracker.py --identify
+#   Point the face at the camera. Note the three IDs that appear.
+#   Move the cube so each tag role (top-middle, bottom-left, bottom-right)
+#   is closest to the camera in turn, then fill in the IDs below.
+#   Re-run with --identify --debug-corners to verify corner ordering.
+#
+# HOW TO MEASURE center_mm:
+#   On the physical face, measure from the face center to each tag center.
+#   Express as (x_mm, y_mm) where +x = right, +y = up when looking at face.
+#   Default values assume equilateral triangle with ~56 mm center-to-center spacing.
+#
+# tag_rotation_deg:
+#   IRRELEVANT now — phase1_tracker.py auto-searches the corner ordering (the
+#   full dihedral group) and locks onto the lowest-reprojection one, so the
+#   printed-tag orientation is resolved automatically.  Left at 0.
+
+face:
+  tag_rotation_deg: 0
+
+  # Calibrated from observation with calibrate_face_layout.py, scaled to a
+  # ruler-measured tag1↔tag2 = 57 mm baseline.  Origin = tag centroid (so the
+  # tracker's tvec is the tag-centroid position, fine for Phase 1).
+  # Face-local frame: +X = right (camera view), +Y = up, Z = 0.
+  # Sanity vs ruler:  1↔2 = 57.0 (matched), 0↔2 = 65.3 (ruler 65), 0↔1 = 63.7
+  # (ruler 68 — ~4 mm off, within hand-measurement noise).
+  tags:
+    - id: 0
+      role: top_middle
+      center_mm: [-1.2, 38.5]
+
+    - id: 1
+      role: bottom_left
+      center_mm: [-27.9, -19.3]
+
+    - id: 2
+      role: bottom_right
+      center_mm: [29.1, -19.3]
+
+# ─── SOLVER ───────────────────────────────────────────────────────────────────
+solver:
+  max_reproj_error_px: 6.0   # Discard pose if reprojection error exceeds this
+  min_visible_tags: 1         # Minimum tags needed for a pose attempt (1–3)
+                              # 1 = always try; 2+ = require better coverage
+
+# ─── CUBE ─────────────────────────────────────────────────────────────────────
+# Push the reported point from the face plane straight INTO the box along the
+# face's inward normal, so it lands at the cube geometric centre.
+#   cube_center_cam = face_tvec - (face_to_center_mm/1000) * R[:,2]
+# R[:,2] is the face OUTWARD normal (toward camera), so subtracting it moves the
+# point away from the camera (deeper) by face_to_center_mm.  For a 100 mm cube
+# the centre is 50 mm behind the face.
+#
+# faces: tag IDs per instrumented face (from HANDOFF.md §3 calibration log).
+# Every face reuses the calibrated triangle template above, re-keyed
+# positionally: ids[0]=top_middle, ids[1]=bottom_left, ids[2]=bottom_right.
+# Each face is solved independently (own corner-perm lock) and the cube centre
+# is fused as a weighted average across all visible faces — so any face keeps
+# tracking alive and they all land on the same physical point.
+# Per-face layouts can be refined later with calibrate_face_layout.py.
+# Remove/comment this map to fall back to single-face (front only) tracking.
+cube:
+  face_to_center_mm: 50.0
+  faces:
+    front: [0, 1, 2]
+    right: [3, 4, 5]
+    back:  [6, 7, 8]
+    left:  [9, 10, 11]
+
+# ─── MOTION (absolute velocity + displacement) ────────────────────────────────
+# Computed from the FACE centre (robust), shown live in the web page.
+# Vision velocity is noisy because it differentiates position over ~1/60 s, so we
+# measure it as the slope across a time window and deadband the result.
+#   vel_window_s  : velocity = slope across this many seconds (larger = smoother,
+#                   slightly more lag).  0.30 s drops noise ~20× vs frame-to-frame.
+#   deadband_mm_s : speeds below this read exactly 0 (kills the residual noise
+#                   floor so a stationary payload shows 0).  Set 0 to disable.
+#   pos_ema_alpha : 0–1 low-pass on position for a steady displacement readout.
+#   gap_s         : tracking dropouts longer than this reset the velocity window.
+motion:
+  vel_window_s: 0.30
+  deadband_mm_s: 4.0
+  pos_ema_alpha: 0.4
+  gap_s: 0.25
+
+# ─── DISPLAY ──────────────────────────────────────────────────────────────────
+display:
+  stream_port: 8092      # MJPEG stream port (avoid 8090 used by wall_tracker)
+  axis_length_m: 0.05    # Length of drawn coordinate axes on the face
+  jpeg_quality: 72       # MJPEG encode quality (1–100)
+  enable_stream: false   # disabled to test camera/encoder phase-shift hypothesis
+
+# ─── CALIBRATION ──────────────────────────────────────────────────────────────
+# Camera-vs-encoder swing correction. Fit with map_fov_boundary.py + run_calibration.py:
+# fit_camera_encoder_calibration.py — do not hand-tune these; re-run the fit
+# after any change to tag_size_m, rope_length_m, or the camera mount.
+#
+# IMPORTANT: this rig's camera is a fixed tripod camera, not mounted on the
+# cart, so the scale needed to match the encoder can vary with the cart's
+# absolute X position along the rail (confirmed: TEST_EXP_004 needed ~1.48x,
+# TEST_EXP_005 needed ~1.24x, from this same face_config, different cart
+# start position). camera_swing_scale below is only exactly right at the
+# single cart position it was fit at.
+#
+# To recalibrate: run map_fov_boundary.py (maps the trackable area), then
+# run_calibration.py (runs the grid, fits, and writes scale_vs_x below
+# automatically). When present, scale_vs_x OVERRIDES camera_swing_scale,
+# evaluated live at the cart's current X.
+calibration:
+  camera_swing_scale: 0.7159      # flat fallback; encoder_swing ~= camera_swing * scale + offset
+  camera_swing_offset_mm: 0.0
+  scale_vs_x:                     # applied by run_calibration.py 2026-07-08 09:42
+    m: 0.00012845009
+    c: 0.68940277
+
+  # scale_vs_x:
+  #   m: 0.0          # slope, per mm of cart X
+  #   c: 0.7159       # intercept
+
+# ─── PHASE 2 SKETCH (do not implement yet) ────────────────────────────────────
+# When extending to the full cube:
+# - Each of the 4 instrumented faces gets its own tag list with center_mm values
+#   in a SHARED cube-body frame (origin = cube geometric center).
+# - Face normals point outward: +X, -X, +Z, -Z faces of the 100 mm cube.
+# - Each face contributes its own solvePnP solve.
+# - Cube center in camera frame = average of (face_tvec + R @ face_normal_offset)
+#   across all visible faces, where face_normal_offset = ±50 mm along the normal.
+# - Full 6-DOF cube pose is then a single weighted average or a separate
+#   global PnP solve over all visible corners from all faces simultaneously.

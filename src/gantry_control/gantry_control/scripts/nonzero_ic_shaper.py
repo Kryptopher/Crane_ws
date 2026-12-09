@@ -244,6 +244,28 @@ class NonzeroIcFiveSwitchShaper:
 
 
 @dataclass(frozen=True)
+class NonzeroIcThreePulseShaper(NonzeroIcFiveSwitchShaper):
+    """Professor's robust three-pulse NZIC shaper (numerical solution).
+
+    Three rectangular velocity pulses of length ``move_duration_s`` start at
+    ``impulse_times_s = (0, T1, T2)`` with amplitudes ``(A0, A1, A2)``. They
+    satisfy nominal cancellation, zero first-order frequency sensitivity and
+    unity gain. Among the admissible solutions found (all A_k >= 0, ordered
+    times, every constant-velocity segment at least ``minimum_segment_s``),
+    the one with the smallest T2 is returned, as in the paper.
+    """
+
+    minimum_segment_s: float = 0.0
+    candidate_count: int = 0
+
+    @property
+    def shortest_segment_s(self) -> float:
+        events = self.gain_events()
+        return min(
+            later[0] - earlier[0] for earlier, later in zip(events, events[1:]))
+
+
+@dataclass(frozen=True)
 class NonzeroIcThreeSegmentReversal:
     """Exact three-segment NZIC schedule with bounded reversal allowed."""
 
@@ -426,28 +448,41 @@ class FreeSwingFrequencyEstimate:
     reference_time_s: float
     window_duration_s: float
     sample_count: int
+    decay_rate_1_s: float = 0.0
 
     def oscillation_state_at(self, time_s: float) -> tuple[float, float]:
-        """Return fitted displacement and velocity, excluding sensor offset."""
-        phase = self.omega_n_rad_s * (float(time_s) - self.reference_time_s)
+        """Return fitted displacement and velocity, excluding sensor offset.
+
+        With a decay rate sigma the swing is exp(-sigma*tau)*(C cos(w tau) + S sin(w tau)),
+        tau measured from reference_time_s; sigma = 0 is the original undamped fit.
+        """
+        tau = float(time_s) - self.reference_time_s
+        phase = self.omega_n_rad_s * tau
         cosine = math.cos(phase)
         sine = math.sin(phase)
-        position_mm = (
+        envelope = math.exp(-self.decay_rate_1_s * tau)
+        oscillation = (
             self.cosine_coefficient_mm * cosine
             + self.sine_coefficient_mm * sine
         )
-        velocity_mm_s = self.omega_n_rad_s * (
+        position_mm = envelope * oscillation
+        velocity_mm_s = envelope * (self.omega_n_rad_s * (
             -self.cosine_coefficient_mm * sine
             + self.sine_coefficient_mm * cosine
-        )
+        ) - self.decay_rate_1_s * oscillation)
         return position_mm, velocity_mm_s
 
 
 def fit_free_swing_at_fixed_frequency(
     samples: Iterable[tuple[float, float]],
     omega_rad_s: float,
+    decay_rate_1_s: float = 0.0,
 ) -> FreeSwingFrequencyEstimate:
     """Fit offset/cosine/sine coefficients at a prescribed frequency.
+
+    decay_rate_1_s (sigma = zeta*omega) fixes a known exponential decay of the
+    swing so a constant-amplitude fit does not report the window-average
+    amplitude of a decaying swing; 0 keeps the original undamped fit.
 
     This is intended for direct-state hardware gates.  Position history is
     considerably less noisy than a one-sample encoder derivative, while the
@@ -470,10 +505,13 @@ def fit_free_swing_at_fixed_frequency(
     relative_times = times - reference_time_s
     if relative_times[-1] - relative_times[0] <= 0.0:
         raise ValueError('fixed-frequency swing fit needs positive duration')
+    if not math.isfinite(decay_rate_1_s) or decay_rate_1_s < 0.0:
+        raise ValueError('fixed-fit decay rate must be finite and nonnegative')
+    envelope = np.exp(-decay_rate_1_s * relative_times)
     design = np.column_stack((
         np.ones_like(relative_times),
-        np.cos(omega_rad_s * relative_times),
-        np.sin(omega_rad_s * relative_times),
+        envelope * np.cos(omega_rad_s * relative_times),
+        envelope * np.sin(omega_rad_s * relative_times),
     ))
     coefficients, _, rank, _ = np.linalg.lstsq(
         design, positions, rcond=None)
@@ -496,7 +534,50 @@ def fit_free_swing_at_fixed_frequency(
         reference_time_s=reference_time_s,
         window_duration_s=float(times[-1] - times[0]),
         sample_count=len(times),
+        decay_rate_1_s=float(decay_rate_1_s),
     )
+
+
+def phase_locked_activation_time(
+    *,
+    swing_mm: float,
+    velocity_mm_s: float,
+    sample_time_s: float,
+    omega_rad_s: float,
+    target_swing_mm: float,
+    target_velocity_mm_s: float,
+    earliest_time_s: float,
+    decay_rate_1_s: float = 0.0,
+) -> tuple[float, float, float]:
+    """Earliest time >= earliest_time_s at which a free swing reaches the target phase.
+
+    The free swing is x = R exp(-sigma t) cos(theta), v = R exp(-sigma t)
+    (-sigma cos(theta) - omega sin(theta)) with theta advancing at omega, so a
+    state (x, v) has phase atan2(-(v + sigma x)/omega, x) and amplitude
+    hypot(x, (v + sigma x)/omega). The target state defines the target phase.
+    Returns (activation_time_s, swing amplitude at that time, target amplitude);
+    the caller checks the amplitude. sigma = 0 is the undamped case.
+    """
+    values = (swing_mm, velocity_mm_s, sample_time_s, omega_rad_s,
+              target_swing_mm, target_velocity_mm_s, earliest_time_s, decay_rate_1_s)
+    if (not all(math.isfinite(float(value)) for value in values) or omega_rad_s <= 0.0
+            or decay_rate_1_s < 0.0):
+        raise ValueError('phase-locked activation inputs must be finite with omega > 0, sigma >= 0')
+    omega = float(omega_rad_s)
+    sigma = float(decay_rate_1_s)
+
+    def phase_and_amplitude(x, v):
+        quadrature = (float(v) + sigma * float(x)) / omega
+        return math.atan2(-quadrature, float(x)), math.hypot(float(x), quadrature)
+
+    phase, amplitude = phase_and_amplitude(swing_mm, velocity_mm_s)
+    target_phase, target_amplitude = phase_and_amplitude(target_swing_mm, target_velocity_mm_s)
+    period = 2.0 * math.pi / omega
+    activation = float(sample_time_s) + ((target_phase - phase) % (2.0 * math.pi)) / omega
+    if activation < earliest_time_s:
+        activation += math.ceil((earliest_time_s - activation) / period) * period
+    amplitude_at_activation = amplitude * math.exp(-sigma * (activation - float(sample_time_s)))
+    return activation, amplitude_at_activation, target_amplitude
 
 
 @dataclass(frozen=True)
@@ -1219,6 +1300,181 @@ def solve_nonzero_ic_five_switch(
             f'gain range=[{result.minimum_gain:.6f}, '
             f'{result.maximum_gain:.6f}]')
     return result
+
+def _three_pulse_equations(variables, phi, alpha, beta):
+    """Paper conditions in phase form, theta_k = omega*T_k, Phi = omega*Tp.
+
+    Rows: Re and Im of nominal cancellation, the two frequency-derivative
+    conditions (scaled by omega/vmax), and unity gain.
+    """
+    a0, a1, a2, theta1, theta2 = variables
+    rows = np.zeros(5)
+    for amplitude, theta in ((a0, 0.0), (a1, theta1), (a2, theta2)):
+        end = theta + phi
+        rows[0] += amplitude * (math.cos(theta) - math.cos(end))
+        rows[1] += amplitude * (math.sin(end) - math.sin(theta))
+        rows[2] += amplitude * (end * math.cos(end) - theta * math.cos(theta))
+        rows[3] += amplitude * (theta * math.sin(theta) - end * math.sin(end))
+        rows[4] += amplitude
+    rows[0] -= beta
+    rows[1] -= alpha
+    rows[2] -= alpha
+    rows[4] -= 1.0
+    return rows
+
+
+def _staircase_segments(times, amplitudes, pulse_duration):
+    changes = sorted(
+        [(float(t), float(a)) for t, a in zip(times, amplitudes)]
+        + [(float(t) + pulse_duration, -float(a)) for t, a in zip(times, amplitudes)])
+    edges = []
+    for time_s, _ in changes:
+        if not edges or time_s - edges[-1] > 1.0e-9:
+            edges.append(time_s)
+    return [later - earlier for earlier, later in zip(edges, edges[1:])]
+
+
+def solve_nonzero_ic_three_pulse_robust(
+    *,
+    initial_swing_mm: float,
+    initial_payload_velocity_mm_s: float,
+    maximum_speed_mm_s: float,
+    omega_n_rad_s: float,
+    move_duration_s: float,
+    initial_delay_s: float = 0.0,
+    minimum_segment_s: float = 0.4,
+    maximum_final_delay_periods: float = 4.0,
+    residual_tolerance: float = 1.0e-8,
+) -> NonzeroIcThreePulseShaper:
+    """Solve the professor's robust three-pulse NZIC shaper numerically.
+
+    Unknowns A0, A1, A2, T1, T2 (T0 = 0); conditions g1..g5 of the paper:
+    zero residual at omega, zero d(residual)/d(omega) with the initial state
+    held fixed, and A0 + A1 + A2 = 1. The system is nonlinear with several
+    solutions, so a fixed deterministic grid of starting points is used. A
+    solution is admissible when every A_k >= 0 (speed stays in [0, vmax]),
+    0 < T1 < T2 <= maximum_final_delay_periods periods and every
+    constant-velocity segment lasts at least ``minimum_segment_s``. The
+    admissible solution with the smallest T2 is returned. Raises ValueError
+    when none is found (which does not prove that none exists).
+    """
+    from scipy.optimize import fsolve
+
+    values = (initial_swing_mm, initial_payload_velocity_mm_s, maximum_speed_mm_s,
+              omega_n_rad_s, move_duration_s, initial_delay_s, minimum_segment_s,
+              maximum_final_delay_periods, residual_tolerance)
+    if any(not math.isfinite(float(value)) for value in values):
+        raise ValueError('nonzero-IC three-pulse inputs must be finite')
+    if maximum_speed_mm_s <= 0.0 or omega_n_rad_s <= 0.0 or move_duration_s <= 0.0:
+        raise ValueError('nonzero-IC three-pulse speed, frequency and duration must be positive')
+    if initial_delay_s < 0.0 or minimum_segment_s < 0.0:
+        raise ValueError('nonzero-IC three-pulse delay and minimum segment must be nonnegative')
+    if maximum_final_delay_periods <= 0.0 or residual_tolerance <= 0.0:
+        raise ValueError('nonzero-IC three-pulse limits must be positive')
+
+    omega = float(omega_n_rad_s)
+    vmax = float(maximum_speed_mm_s)
+    pulse_duration = float(move_duration_s)
+    delay = float(initial_delay_s)
+    cosine, sine = math.cos(omega * delay), math.sin(omega * delay)
+    activation_swing_mm = (
+        float(initial_swing_mm) * cosine
+        + float(initial_payload_velocity_mm_s) * sine / omega)
+    activation_velocity_mm_s = (
+        -omega * float(initial_swing_mm) * sine
+        + float(initial_payload_velocity_mm_s) * cosine)
+    alpha = omega * activation_swing_mm / vmax
+    beta = activation_velocity_mm_s / vmax
+    phi = omega * pulse_duration
+    if abs(1.0 - complex(math.cos(phi), -math.sin(phi))) <= 1.0e-8:
+        raise ValueError(
+            'singular nonzero-IC three-pulse pulse: omega*Tp is an integer multiple of 2*pi')
+
+    theta_max = 2.0 * math.pi * float(maximum_final_delay_periods)
+    candidates = []
+    # Seeds cover the whole admissible region 0 < theta1 < theta2 <= theta_max at about one
+    # seed per radian in each direction; a coarser grid that only reached 2 periods missed
+    # admissible roots (e.g. every XV design above 5 deg at vmax 375, xf 1000).
+    starts = np.linspace(0.05, theta_max, max(24, int(math.ceil(theta_max)) + 1))
+    for theta1_start in starts:
+        for theta2_start in starts[starts > theta1_start]:
+            # Seed the amplitudes from the three conditions linear in them.
+            matrix = np.array([
+                [math.cos(t) - math.cos(t + phi) for t in (0.0, theta1_start, theta2_start)],
+                [math.sin(t + phi) - math.sin(t) for t in (0.0, theta1_start, theta2_start)],
+                [1.0, 1.0, 1.0],
+            ])
+            try:
+                seed_amplitudes = np.linalg.solve(matrix, np.array([beta, alpha, 1.0]))
+            except np.linalg.LinAlgError:
+                seed_amplitudes = np.full(3, 1.0 / 3.0)
+            if not np.all(np.isfinite(seed_amplitudes)) or np.max(np.abs(seed_amplitudes)) > 10.0:
+                seed_amplitudes = np.full(3, 1.0 / 3.0)
+            start = np.concatenate((seed_amplitudes, (theta1_start, theta2_start)))
+            solution, _, flag, _ = fsolve(
+                _three_pulse_equations, start, args=(phi, alpha, beta),
+                full_output=True, xtol=1.0e-13)
+            if flag != 1:
+                continue
+            if np.max(np.abs(_three_pulse_equations(solution, phi, alpha, beta))) > residual_tolerance:
+                continue
+            a0, a1, a2, theta1, theta2 = (float(value) for value in solution)
+            if min(a0, a1, a2) < -1.0e-9:
+                continue
+            if not (0.0 < theta1 < theta2 <= theta_max):
+                continue
+            times = (0.0, theta1 / omega, theta2 / omega)
+            amplitudes = (max(a0, 0.0), max(a1, 0.0), max(a2, 0.0))
+            segments = _staircase_segments(times, amplitudes, pulse_duration)
+            if min(segments) < float(minimum_segment_s) - 1.0e-9:
+                continue
+            if any(abs(theta2 - other[1][2] * omega) < 1.0e-6
+                   and abs(theta1 - other[1][1] * omega) < 1.0e-6 for other in candidates):
+                continue
+            candidates.append((theta2, times, amplitudes))
+    if not candidates:
+        raise ValueError(
+            'no admissible robust three-pulse solution (A_k >= 0, segments >= '
+            f'{minimum_segment_s:.3f} s, T2 <= {maximum_final_delay_periods:g} periods) '
+            f'for x0={activation_swing_mm:.2f} mm, v0={activation_velocity_mm_s:.2f} mm/s, '
+            f'vmax={vmax:.1f} mm/s, Tp={pulse_duration:.3f} s, omega={omega:.4f} rad/s')
+    candidates.sort(key=lambda item: item[0])
+    _, times, amplitudes = candidates[0]
+
+    terminal = _robust_terminal_state(
+        initial_swing_mm=activation_swing_mm,
+        initial_payload_velocity_mm_s=activation_velocity_mm_s,
+        maximum_speed_mm_s=vmax,
+        omega_rad_s=omega,
+        move_duration_s=pulse_duration,
+        impulse_times_s=np.asarray(times),
+        start_amplitudes=np.asarray(amplitudes),
+        stop_amplitudes=np.asarray(amplitudes),
+    )
+    scale = max(abs(activation_swing_mm), abs(activation_velocity_mm_s) / omega,
+                vmax / omega, 1.0)
+    normalized_terminal = max(abs(float(terminal[0])), abs(float(terminal[1]))) / scale
+    if normalized_terminal > 1.0e3 * residual_tolerance:
+        raise ValueError(
+            'nonzero-IC three-pulse terminal verification failed: '
+            f'normalized residual={normalized_terminal:.3e}')
+    rows = _three_pulse_equations(
+        (*amplitudes, times[1] * omega, times[2] * omega), phi, alpha, beta)
+    return NonzeroIcThreePulseShaper(
+        impulse_times_s=times,
+        amplitudes=amplitudes,
+        move_duration_s=pulse_duration,
+        omega_n_rad_s=omega,
+        initial_swing_mm=float(initial_swing_mm),
+        initial_payload_velocity_mm_s=float(initial_payload_velocity_mm_s),
+        initial_delay_s=delay,
+        terminal_position_residual_mm=float(terminal[0]),
+        terminal_velocity_residual_mm_s=float(terminal[1] * omega),
+        derivative_condition_error=float(math.hypot(rows[2], rows[3])),
+        minimum_segment_s=float(minimum_segment_s),
+        candidate_count=len(candidates),
+    )
+
 
 def solve_robust_nonzero_ic_shaper(
     *,

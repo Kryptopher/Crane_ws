@@ -9,6 +9,9 @@ opt-in to keep the default Mission Planner launch lightweight.
   ros2 launch gantry_control mission_planner.launch.py start_phase1_tracker:=true oak_ip:=192.168.0.153
   ros2 launch gantry_control mission_planner.launch.py start_encoder:=false
   ros2 launch gantry_control mission_planner.launch.py start_ic_cart:=false
+  ros2 launch gantry_control mission_planner.launch.py rope_length_m:=0.70
+  ros2 launch gantry_control mission_planner.launch.py controller_rt:=true encoder_rt:=true
+  ros2 launch gantry_control mission_planner.launch.py start_dashboard:=false
 
 Ctrl+C: gantry_controller disables motors and closes Teknic; dashboard calls /gantry/disable.
 """
@@ -48,6 +51,17 @@ def _payload_mount_defaults(config_dir):
     return defaults
 
 
+def _encoder_rope_length_default(encoder_serial_yaml):
+    try:
+        import yaml
+        with open(encoder_serial_yaml, encoding='utf-8') as fh:
+            data = yaml.safe_load(fh) or {}
+        params = (data.get('encoder_serial_node') or {}).get('ros__parameters') or {}
+        return str(float(params['rope_length_m']))
+    except Exception:
+        return '0.9144'
+
+
 def generate_launch_description():
     pkg_share = get_package_share_directory('gantry_control')
     gantry_launch = os.path.join(pkg_share, 'launch', 'gantry.launch.py')
@@ -68,6 +82,13 @@ def generate_launch_description():
         DeclareLaunchArgument('start_encoder', default_value='true'),
         DeclareLaunchArgument('encoder_backend', default_value='serial'),
         DeclareLaunchArgument('encoder_publish_rate_hz', default_value='100.0'),
+        DeclareLaunchArgument('controller_rt', default_value='false'),
+        DeclareLaunchArgument('encoder_rt', default_value='false'),
+        DeclareLaunchArgument('encoder_publish_on_sample', default_value='false'),
+        DeclareLaunchArgument(
+            'rope_length_m',
+            default_value=_encoder_rope_length_default(
+                os.path.join(config_dir, 'encoder_serial.yaml'))),
         DeclareLaunchArgument('start_logger', default_value='false'),
         DeclareLaunchArgument('start_ic_cart', default_value='false'),
         DeclareLaunchArgument('ic_cart_port', default_value='/dev/ttyCH341USB1'),
@@ -75,6 +96,10 @@ def generate_launch_description():
         DeclareLaunchArgument('marker_size', default_value='0.10'),
         DeclareLaunchArgument('stream_port', default_value='8092'),
         DeclareLaunchArgument('dashboard_port', default_value='8081'),
+        DeclareLaunchArgument(
+            'start_dashboard', default_value='true',
+            description='Start the web dashboard. It uses most of a CPU core while a '
+                        'browser is connected; turn it off during timing-sensitive runs.'),
         DeclareLaunchArgument('workspace_m', default_value='1.15'),
         DeclareLaunchArgument('stack_pose_publish_hz', default_value='100.0'),
         DeclareLaunchArgument('stack_pose_sync_adaptive', default_value='false'),
@@ -116,6 +141,10 @@ def generate_launch_description():
                 'start_encoder': LaunchConfiguration('start_encoder'),
                 'encoder_backend': LaunchConfiguration('encoder_backend'),
                 'encoder_publish_rate_hz': LaunchConfiguration('encoder_publish_rate_hz'),
+                'rope_length_m': LaunchConfiguration('rope_length_m'),
+                'controller_rt': LaunchConfiguration('controller_rt'),
+                'encoder_rt': LaunchConfiguration('encoder_rt'),
+                'encoder_publish_on_sample': LaunchConfiguration('encoder_publish_on_sample'),
                 'start_logger': LaunchConfiguration('start_logger'),
                 'oak_ip': LaunchConfiguration('oak_ip'),
                 'marker_size': LaunchConfiguration('marker_size'),
@@ -173,6 +202,7 @@ def generate_launch_description():
             executable='crane_dashboard_server.py',
             name='crane_dashboard_server',
             output='screen',
+            condition=IfCondition(LaunchConfiguration('start_dashboard')),
             parameters=[{
                 'dashboard_port': LaunchConfiguration('dashboard_port'),
                 'camera_proxy': True,

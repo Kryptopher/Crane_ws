@@ -1,0 +1,53 @@
+%
+%
+%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{EXPERIMENTS}
+\label{sec:results_experiments}
+
+The gantry crane analytical solution is tested on the setup shown in Fig.~\ref{fig:Figure_6_Gantry_crane_setup}, with motion along the gantry $x$-axis. The payload's angle with respect to the trolley is measured with an encoder mounted in the gimbal that holds the rope and is recorded through an Arduino Mega 2560 at approximately 99.9~Hz. The angle is converted to the horizontal payload displacement relative to the trolley using the hinge-to-payload-center rope length. The trolley velocity command stream operates at 100~Hz. Each shaped profile is loaded into the motion controller 150~ms before its scheduled start and then executed atomically as a single timed profile, rather than through host-side callback timing.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\columnwidth]
+    {Figures_R0/Figure_6_Gantry_crane_setup.png}\caption{Gantry crane setup in laboratory.}
+    \label{fig:Figure_6_Gantry_crane_setup}
+\end{figure}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+Because the maneuver must begin from a specific nonzero initial condition, each experiment consists of three phases, shown in Figs.~\ref{fig:Figure_7_Experiment_nominal} and \ref{fig:Figure_8_Experiment_perturbed}. During the excitation phase, a bounded closed-loop resonant trolley motion increases the payload oscillation. The trolley then returns to its starting position and is held stationary during the waiting phase. There, a fixed-frequency least-squares sinusoid is fitted to the most recent 1.5~s of payload displacement, and the fitted state is projected to the future controller activation time. The shaped profile is armed once the projected state satisfies $x_0=0\pm2.5$~mm and $v_0=350\pm3$~mm/s, where $x_0$ is the payload displacement relative to the trolley and $v_0$ is positive in the commanded $+x$ direction. The maneuver therefore starts at a zero-displacement crossing of the swing rather than at a swing peak. The projected start states of all experiments were within these tolerances. To ensure that every experiment uses the same analytical schedule, the shapers are evaluated with the exact prescribed values $x_0=0$~mm and $v_0=350$~mm/s.
+
+Two sets of experiments are conducted, both of which run the same trajectory. The first uses the nominal rope length of $0.88265$~m (34.75~in). Identification of $\omega_n$ for this length occurred previously through free-decay tests, which showed negligible damping and gave $\omega_n=3.2955$~rad/s. The input shapers are designed with this frequency. The second set perturbs the system by shortening the rope by $18.7\%$ to $0.71755$~m (28.25~in), which raises the measured natural frequency to approximately $3.654$~rad/s. The shapers are not redesigned, so this set represents a $+10.9\%$ error in the natural frequency. The perturbed frequency is used only by the excitation and waiting phases to reproduce the same physical initial condition; it is never supplied to either shaper. No other changes are made between experiments.
+
+All experiments command a $375$~mm translation with $v_{\max}=500$~mm/s, so $T_p=0.75$~s. From \eqref{eq:crane_parameters_complete}, this gives $\alpha_c=0$, $\beta_c=0.7$, and $\theta_p=2.4716$~rad. The nonrobust two-switch shaper \eqref{eq:crane_nr_solution} gives $A_0=0.6636$, $A_1=0.3364$, and $T_1=0.8408$~s. Because $T_1>T_p$, the command consists of a $331.8$~mm/s pulse and a $168.2$~mm/s pulse separated by a $91$~ms pause, and it lasts $1.59$~s in total. The robust five-switch shaper \eqref{eq:crane_r5_solution} gives $A_k=\{0.5288, 0.1828, 0.2032, 0.0609, 0.0244\}$ at the quarter-period delays $T_k=k\pi/(2\omega_n)$, and it lasts $2.66$~s. Because all amplitudes are positive, both profiles are forward-only. The five switches refer to the five shaper impulses. Each impulse shifts a finite-duration pulse that has both a start and a stop edge, so the commanded velocity in Figs.~\ref{fig:Figure_7_Experiment_nominal} and \ref{fig:Figure_8_Experiment_perturbed} shows more than five steps. Every maneuver reached the target translation within $0.3$~mm.
+
+After the shaped command ends, the payload swing is recorded for 15~s. Residual swing is evaluated over the final 5~s of this window, which excludes the transient at the transition from motion to rest. Two metrics are reported: the peak-to-peak swing angle, and the RMS swing angle after removing the window mean. Removing the mean compensates for static encoder bias and does not change the peak-to-peak value. The experiments shown are representative trials, not a statistical comparison.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% TODO: replace the file names below with the uploaded Fig. 7 and Fig. 8 files.
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]
+    {Figures_R0/Figure_7_Experiment_nominal.png}
+    \caption{Nominal rope length ($0.88265$~m): nonrobust two-switch (left) and robust five-switch (right) experiments. From top to bottom: trolley velocity, payload swing angle, and residual swing angle after the shaped command.}
+    \label{fig:Figure_7_Experiment_nominal}
+\end{figure*}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]
+    {Figures_R0/Figure_8_Experiment_perturbed.png}
+    \caption{Perturbed rope length ($0.71755$~m, $+10.9\%$ frequency error) with both shapers designed for $\omega_n=3.2955$~rad/s: nonrobust two-switch (left) and robust five-switch (right) experiments. Axes match Fig.~\ref{fig:Figure_7_Experiment_nominal}.}
+    \label{fig:Figure_8_Experiment_perturbed}
+\end{figure*}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+Under nominal conditions (Fig.~\ref{fig:Figure_7_Experiment_nominal}), the two-switch shaper leaves $0.650^\circ$ peak-to-peak and $0.224^\circ$ RMS residual swing, while the five-switch shaper leaves $0.427^\circ$ and $0.152^\circ$. This is a reduction of $34.4\%$ and $32.3\%$, respectively, but only $0.22^\circ$ peak-to-peak in absolute terms. Both shapers cancel the nominal linear model, so the theory does not require the robust shaper to perform better here. The remaining nominal residual is attributed to the combined effect of parameter error, actuator dynamics, encoder noise, and unmodeled dynamics.
+
+Under the perturbed condition (Fig.~\ref{fig:Figure_8_Experiment_perturbed}), the nonrobust shaper produced $1.683^\circ$ peak-to-peak residual swing, whereas the robust five-switch profile limited it to $0.475^\circ$, close to its $0.427^\circ$ nominal result. This is a $71.8\%$ reduction in both peak-to-peak and RMS residual swing ($0.594^\circ$ versus $0.168^\circ$). Relative to the nominal case, the two-switch residual increased by $159.0\%$ peak-to-peak and $164.6\%$ RMS, whereas the five-switch residual increased by only $11.4\%$ and $10.4\%$. The robust shaper therefore retains nearly its nominal performance under a frequency error of more than $10\%$, which the nonrobust shaper does not.
+
+The initial state was gated and verified before every maneuver. The sensitivity of both shapers to errors in initial-state estimation was not examined and is left for future work.

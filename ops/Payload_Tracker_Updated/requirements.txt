@@ -1,0 +1,6 @@
+depthai
+numpy
+opencv-python
+pupil-apriltags
+pyyaml
+matplotlib

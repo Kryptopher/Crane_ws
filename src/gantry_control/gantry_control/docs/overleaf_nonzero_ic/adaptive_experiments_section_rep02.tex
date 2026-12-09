@@ -1,0 +1,146 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{EXPERIMENTS}
+\label{sec:results_experiments}
+%
+%
+%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Experimental Setup}
+The proposed adaptive nonzero-initial-condition input shaper was evaluated using the gantry crane shown in Fig.~\ref{fig:gantry_crane_setup}. The trolley was actuated along the horizontal $x$-axis using velocity commands, while motor-encoder feedback provided trolley position and velocity. Measurements and commands were recorded at approximately $100~\mathrm{Hz}$ using the Robot Operating System 2 (ROS~2) control system.
+
+The suspension length was $L=0.9144~\mathrm{m}=914.4~\mathrm{mm}$. Payload swing was measured using a rope-angle encoder. The measured angle was converted from degrees to radians and the corresponding horizontal payload displacement relative to the trolley was calculated as
+
+\begin{equation}
+\theta_e=\frac{\pi}{180}\theta_{e,\mathrm{deg}},
+\qquad
+r=L\sin(\theta_e).
+\end{equation}
+
+The displacement $r$ was used by the online estimator and the nonzero-initial-condition input-shaper solver, while the measured angle was retained for excitation control, frequency correction, and plotting. Because the trolley is stationary during identification, its anchor position defines the local origin. The relative state at $t_0$ therefore provides $x_0=r(t_0)$ and $v_0=\dot r(t_0)$ for the gantry-crane shaper. The available trolley workspace was $0$--$1150~\mathrm{mm}$. Before execution, the predicted trolley position was checked at each switching event. Commands were rejected if the predicted motion exceeded the workspace, required reverse motion, or violated the prescribed velocity limit.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.48\textwidth]
+    {Figures_R0/05_Gantry_Crane_Setup.png}
+    \caption{Experimental gantry crane and suspended-payload system.}
+    \label{fig:gantry_crane_setup}
+\end{figure}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%
+%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Experimental Procedure}
+The experiment was conducted automatically in four stages. First, bounded trolley motion excited the payload to a target swing amplitude of $18^\circ$. The excitation was constrained to remain within the available workspace and was terminated if the payload angle exceeded $30^\circ$. After the excitation converged, the trolley returned to its initial anchor position and was held stationary. The first positive payload peak after the return defines $t_0$. Because $t_0$ is a position extremum, the initial state is $x_0=r(t_0)$ and $v_0=0$. The free swing was then recorded for $4~\mathrm{s}$. The measured response was fitted using
+\begin{align}
+r(t)
+=
+b_0
++
+b_1(t-t_0)
++
+c\cos\left(\omega_f(t-t_0)\right)
++
+d\sin\left(\omega_f(t-t_0)\right),
+\label{eq:experimental_id_model}
+\end{align}
+where the linear term absorbs slow drift. For every candidate frequency, $b_0$, $b_1$, $c$, and $d$ were obtained by linear least
+squares. The frequency minimizing
+\begin{align}
+E_{\mathrm{NRMSE}}
+=
+\frac{\mathrm{RMSE}}
+{\sqrt{c^2+d^2}}
+\label{eq:experimental_nrmse}
+\end{align}
+was selected. A 401-point search between $2.6$ and $4.0~\mathrm{rad/s}$ was used, followed by quadratic interpolation about the minimum. The estimate was accepted only when the following conditions were satisfied:
+\begin{align}
+N &\geq 100, &
+T_{\mathrm{window}} \geq 3.6~\mathrm{s}, \nonumber\\
+\sqrt{c^2+d^2} &\geq 10~\mathrm{mm}, &
+E_{\mathrm{NRMSE}} &\leq 0.05.
+\end{align}
+Solutions within one grid interval of either frequency-search boundary were also rejected. Because the initial swing exceeded the small-angle range, the measured finite-amplitude frequency $\hat{\omega}_f$ was converted to the corresponding small-angle pendulum frequency:
+\begin{equation}
+k
+=
+\sin\!\left(\frac{\hat{\theta}_a}{2}\right),
+\qquad
+\hat{\omega}_n
+=
+\hat{\omega}_f\left[1+\gamma\left(\frac{2K(k)}{\pi}-1\right)\right],
+\end{equation}
+where $\hat{\theta}_a$ is the fitted swing amplitude measured directly by the encoder and $K(k)$ is the complete elliptic integral of the first kind. The factor $\gamma=1.19$ was calibrated from a separate free-decay test of this payload; $\gamma=1$ corresponds to an ideal simple pendulum. The fitted finite-amplitude frequency $\hat{\omega}_f$ was retained for state prediction, while the corrected frequency $\hat{\omega}_n$ was supplied to the closed-form input shaper. The identification interval, from $t_0$ to the activation time $t_s$, was
+\begin{align}
+\tau=t_s-t_0=5~\mathrm{s},
+\label{eq:experimental_tau}
+\end{align}
+of which the first $4~\mathrm{s}$ of free swing were used for the fit and the remainder for computing and loading the shaped profile. The complete velocity profile and activation time $t_s$ were then transferred atomically to the real-time gantry controller, and the maneuver was activated at $t_s$. The commanded trolley displacement and maximum velocity were
+\begin{align}
+D&=1000~\mathrm{mm}, &
+v_{\max}&=750~\mathrm{mm/s},
+\end{align}
+giving a nominal pulse duration of
+\begin{align}
+T_p=\frac{D}{v_{\max}}=1.3333~\mathrm{s}.
+\end{align}
+Defining the local maneuver time $t_m=t-t_s$, the resulting velocity profile was
+\begin{align}
+\dot{x}_i(t_m)=
+\begin{cases}
+A_0v_{\max}, & 0\leq t_m<T,\\
+v_{\max}, & T\leq t_m<T_p,\\
+A_1v_{\max}, & T_p\leq t_m<T_p+T,\\
+0, & t_m\geq T_p+T.
+\end{cases}
+\label{eq:experimental_velocity_profile}
+\end{align}
+Only forward-motion solutions satisfying $0\leq A_0,A_1\leq1$ and $0<T\leq T_p$ were accepted. The analytical terminal displacement and velocity residuals were also verified numerically before the command was executed. Following the maneuver, the trolley was held stationary and the payload swing was recorded for an additional $10~\mathrm{s}$. Residual swing is reported over the final $5~\mathrm{s}$ of this window as the peak-to-peak angle and the RMS angle after removing the window mean.
+%
+%
+%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Experimental Results}
+The automatic excitation produced a fitted initial swing amplitude of
+\begin{align}
+\hat{\theta}_a=17.91^\circ,
+\end{align}
+with an initial state of $x_0=279.14~\mathrm{mm}$ and $v_0=0$ at $t_0$. The online estimator identified the finite-amplitude frequency as
+\begin{align}
+\hat{\omega}_f=3.28114~\mathrm{rad/s},
+\end{align}
+with $E_{\mathrm{NRMSE}}=0.0110$. The nonlinear pendulum correction factor was $1.00731$, resulting in the shaper frequency
+\begin{align}
+\hat{\omega}_n=3.30512~\mathrm{rad/s}.
+\end{align}
+The identification interval was $\tau=5~\mathrm{s}$. The closed-form nonzero-initial-condition solution produced
+\begin{align}
+A_0&=0.86124, &
+A_1&=0.13876, &
+T&=0.73202~\mathrm{s}.
+\end{align}
+The corresponding trolley velocity levels were approximately $645.93$, $750$, $104.07$, and $0~\mathrm{mm/s}$. At activation, the payload was at approximately $-202~\mathrm{mm}$ and moving at $600~\mathrm{mm/s}$, so the maneuver began neither at a swing peak nor at zero payload velocity; this evolution from $t_0$ was accounted for through $\tau$. The trolley traveled $999.97~\mathrm{mm}$ for the commanded $1000~\mathrm{mm}$ displacement. Fig.~\ref{fig:06_Experiments_Nonzero_Adaptive} shows the complete experiment, including automatic excitation, free-swing identification, shaped motion, and residual measurement. During the final $5~\mathrm{s}$ of the residual interval, the payload response was $0.817^\circ$ peak-to-peak with a demeaned RMS value of $0.275^\circ$. The estimated pre-maneuver oscillation was $35.82^\circ$ peak-to-peak. Therefore, the shaped maneuver reduced the
+peak-to-peak swing by approximately $97.7\%$.
+% \begin{align}
+% \eta
+% &=
+% \left(
+% 1-\frac{0.817}{35.82}
+% \right)100\%
+% =
+% 97.7\%.
+% \end{align}
+This is also illustrated in Fig.~\ref{fig:06_Experiments_Nonzero_Adaptive}. A constant encoder-angle offset was removed when displaying the swing and calculating the demeaned residual RMS. This post-processing operation did not alter the raw measurements or the data supplied to the online estimator. Without prior estimation, the adaptive input shaper can still tackle non-zero initial conditions with a reasonable estimate collected in the identification phase, bringing the payload to near rest at the end of the maneuver.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{figure}
+    \centering
+    \includegraphics[width=\columnwidth]{Figures_R0/06_Experiments_Nonzero_Adaptive.eps}
+    \caption{Adaptive nonzero-initial-condition experiment showing bounded
+    payload excitation, the $\tau=5~\mathrm{s}$ identification interval,
+    shaped trolley motion, and the residual payload swing for gantry crane apparatus.
+    %\Stein{Residual oscillation of the suspended payload when applying an adaptive nonzero-initial-condition input shaper on the gantry crane.}
+    }
+    \label{fig:06_Experiments_Nonzero_Adaptive}
+\end{figure}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

@@ -50,6 +50,18 @@ def _payload_mount_defaults(config_dir):
     return defaults
 
 
+def _encoder_rope_length_default(encoder_serial_yaml):
+    """rope_length_m from encoder_serial.yaml, so the yaml stays the default."""
+    try:
+        import yaml
+        with open(encoder_serial_yaml, encoding='utf-8') as fh:
+            data = yaml.safe_load(fh) or {}
+        params = (data.get('encoder_serial_node') or {}).get('ros__parameters') or {}
+        return str(float(params['rope_length_m']))
+    except Exception:
+        return '0.9144'
+
+
 def generate_launch_description():
     launch_dir = os.path.dirname(os.path.abspath(__file__))
     config_dir = os.path.normpath(os.path.join(launch_dir, '..', 'config'))
@@ -78,6 +90,22 @@ def generate_launch_description():
         DeclareLaunchArgument('start_encoder', default_value='false'),
         DeclareLaunchArgument('encoder_backend', default_value='serial'),
         DeclareLaunchArgument('encoder_publish_rate_hz', default_value='100.0'),
+        DeclareLaunchArgument(
+            'controller_rt', default_value='false',
+            description='Run gantry_controller at SCHED_FIFO priority 50. Needs '
+                        'an rtprio limit for this user (limits.d).'),
+        DeclareLaunchArgument(
+            'encoder_publish_on_sample', default_value='false',
+            description='Encoder node publishes every serial sample as it arrives '
+                        'instead of the newest one per 100 Hz timer tick.'),
+        DeclareLaunchArgument(
+            'encoder_rt', default_value='false',
+            description='Run encoder_serial_node at SCHED_FIFO priority 45.'),
+        DeclareLaunchArgument(
+            'rope_length_m',
+            default_value=_encoder_rope_length_default(encoder_serial_yaml),
+            description='Hinge-to-payload length used by the encoder node to '
+                        'convert swing angle to mm.'),
         DeclareLaunchArgument('start_gantry_frame', default_value='false'),
         DeclareLaunchArgument('start_logger', default_value='true'),
         DeclareLaunchArgument('oak_ip', default_value='192.168.0.153'),
@@ -119,6 +147,7 @@ def generate_launch_description():
             executable='gantry_controller',
             name='gantry_controller',
             output='screen',
+            prefix=PythonExpression(["'chrt -f 50' if '", LaunchConfiguration('controller_rt'), "' == 'true' else ''"]),
             emulate_tty=True,
             parameters=[
                 gantry_yaml,
@@ -191,12 +220,21 @@ def generate_launch_description():
             executable='encoder_serial_node',
             name='encoder_serial_node',
             output='screen',
+            prefix=PythonExpression(["'chrt -f 45' if '", LaunchConfiguration('encoder_rt'), "' == 'true' else ''"]),
             parameters=[
                 encoder_serial_yaml,
                 {
                     'publish_rate_hz': ParameterValue(
                         LaunchConfiguration('encoder_publish_rate_hz'),
                         value_type=float,
+                    ),
+                    'rope_length_m': ParameterValue(
+                        LaunchConfiguration('rope_length_m'),
+                        value_type=float,
+                    ),
+                    'publish_on_sample': ParameterValue(
+                        LaunchConfiguration('encoder_publish_on_sample'),
+                        value_type=bool,
                     ),
                 },
             ],

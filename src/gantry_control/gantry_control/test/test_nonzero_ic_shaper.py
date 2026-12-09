@@ -5,6 +5,7 @@ from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
+from gantry_control.msg import TrajCmd
 from std_msgs.msg import Float64MultiArray, MultiArrayDimension
 
 from adaptive_paper_tdf_player import (
@@ -1654,6 +1655,146 @@ def test_direct_five_switch_gates_projection_then_uses_exact_target_state(
     assert player.nonzero_ic_initial_delay_s == pytest.approx(0.0)
 
 
+def _direct_two_switch_player(monkeypatch, extra_args, x_mm, v_mm_s):
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'nonzero-ic', '--axis', 'x',
+        '--target-distance-mm', '1100', '--vmax-mm-s', '394',
+        '--max-travel-mm', '1120', '--workspace-min-mm', '0',
+        '--workspace-max-mm', '1150', '--workspace-margin-mm', '5',
+        '--nonzero-ic-max-command-speed-mm-s', '394',
+        '--no-nonzero-ic-adaptive-frequency',
+        '--nonzero-ic-omega-rad-s', '3.2623',
+        '--nonzero-ic-two-switch-professor',
+        '--nonzero-ic-direct-state-start',
+        '--nonzero-ic-direct-target-swing-mm', '125.3',
+        '--nonzero-ic-direct-target-velocity-mm-s', '0',
+        '--nonzero-ic-direct-swing-tolerance-mm', '3',
+        '--nonzero-ic-direct-velocity-tolerance-mm-s', '10',
+        '--no-nonzero-ic-start-at-peak', '--excite',
+        '--excite-omega-rad-s', '3.2623',
+        *extra_args,
+    ])
+    monkeypatch.setattr(
+        'adaptive_paper_tdf_player.time.monotonic', lambda: 100.0)
+    return SimpleNamespace(
+        args=parse_args(), direction=1.0, vmax_abs_mm_s=394.0,
+        tf=1100.0 / 394.0,
+        nonzero_ic_id_start_wall=None,
+        latest_swing_mm=x_mm,
+        latest_payload_rel_vx_mm_s=v_mm_s,
+        latest_payload_rel_vy_mm_s=0.0,
+        latest_payload_rel_raw_vx_mm_s=v_mm_s,
+        latest_payload_queue_delay_ms=0.0,
+        latest_payload_encoder_sample_age_ms=0.0,
+        latest_cart_state_sample=GantryStateSample(
+            rx_wall=0.0, stamp=0.0, x=0.03, y=0.0, vx=0.0, vy=0.0),
+        latest_gantry_state_sample=None,
+        nonzero_ic_predicted_command_start_swing_mm=None,
+        nonzero_ic_predicted_command_start_payload_velocity_mm_s=None,
+        get_logger=lambda: _RecordingLogger(),
+    )
+
+
+def test_direct_two_switch_zero_ic_design_gates_live_state_then_uses_zv(
+    monkeypatch,
+):
+    player = _direct_two_switch_player(
+        monkeypatch, ['--nonzero-ic-design-zero-ic'], 124.0, 4.0)
+
+    AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+        player, state_capture_wall_override=100.0)
+
+    omega = 3.2623
+    assert player.nonzero_ic_initial_swing_mm == pytest.approx(0.0)
+    assert player.nonzero_ic_initial_payload_velocity_mm_s == pytest.approx(0.0)
+    assert player.nonzero_ic_predicted_command_start_swing_mm == pytest.approx(
+        124.0)
+    assert (
+        player.nonzero_ic_predicted_command_start_payload_velocity_mm_s
+        == pytest.approx(4.0)
+    )
+    assert player.schedule.source == (
+        'nonzero_ic_two_switch_professor_zero_ic_design')
+    speeds = [speed for _, speed in player.nonzero_ic_profile_events]
+    times = [time_s for time_s, _ in player.nonzero_ic_profile_events]
+    assert speeds[0] == pytest.approx(0.5 * 394.0)
+    assert times[1] == pytest.approx(math.pi / omega)
+
+
+def test_direct_two_switch_ic_aware_uses_measured_state(monkeypatch):
+    player = _direct_two_switch_player(monkeypatch, [], 124.0, 4.0)
+
+    AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+        player, state_capture_wall_override=100.0)
+
+    assert player.nonzero_ic_initial_swing_mm == pytest.approx(124.0)
+    assert player.nonzero_ic_initial_payload_velocity_mm_s == pytest.approx(4.0)
+    assert player.schedule.source == 'nonzero_ic_two_switch_professor'
+
+
+_REST_BASELINE_ARGS = [
+    'adaptive_paper_tdf_player.py',
+    '--profile', 'nonzero-ic', '--axis', 'x',
+    '--target-distance-mm', '1100', '--vmax-mm-s', '397',
+    '--max-travel-mm', '1150', '--workspace-min-mm', '0',
+    '--workspace-max-mm', '1150', '--workspace-margin-mm', '5',
+    '--nonzero-ic-max-command-speed-mm-s', '397',
+    '--no-nonzero-ic-adaptive-frequency',
+    '--nonzero-ic-omega-rad-s', '3.2895',
+    '--nonzero-ic-two-switch-professor',
+    '--nonzero-ic-direct-state-start', '--no-nonzero-ic-start-at-peak',
+    '--nonzero-ic-direct-target-swing-mm', '0',
+    '--nonzero-ic-direct-target-velocity-mm-s', '0',
+    '--nonzero-ic-direct-swing-tolerance-mm', '3',
+    '--nonzero-ic-direct-velocity-tolerance-mm-s', '10',
+    '--controller-timed-profile',
+]
+
+
+def test_zero_ic_design_from_rest_is_accepted_without_excite(monkeypatch):
+    monkeypatch.setattr(
+        sys, 'argv', _REST_BASELINE_ARGS + ['--nonzero-ic-design-zero-ic'])
+    assert check_args(parse_args()) is True
+
+
+def test_ic_aware_direct_start_still_requires_excite(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', _REST_BASELINE_ARGS)
+    assert check_args(parse_args()) is False
+
+
+def test_rest_baseline_motion_start_goes_to_direct_gate(monkeypatch):
+    monkeypatch.setattr(
+        sys, 'argv', _REST_BASELINE_ARGS + ['--nonzero-ic-design-zero-ic'])
+    monkeypatch.setattr(
+        'adaptive_paper_tdf_player.time.monotonic', lambda: 42.0)
+    player = SimpleNamespace(
+        args=parse_args(), motion_started=False, exciter=None,
+        latest_cart_q_mm=30.0, get_logger=lambda: _RecordingLogger())
+    msg = SimpleNamespace(command=TrajCmd.MOTION_START)
+
+    AdaptivePaperTdfPlayer._traj_cmd_cb(player, msg)
+
+    assert player.phase == 'wait_peak'
+    assert player.nonzero_ic_direct_state_wait_start_wall == 42.0
+    assert player.wall_start is None
+
+
+def test_zero_ic_design_requires_direct_two_switch(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'nonzero-ic', '--axis', 'x',
+        '--target-distance-mm', '1100', '--vmax-mm-s', '394',
+        '--nonzero-ic-max-command-speed-mm-s', '394',
+        '--no-nonzero-ic-adaptive-frequency',
+        '--nonzero-ic-omega-rad-s', '3.2623',
+        '--nonzero-ic-two-switch-professor',
+        '--nonzero-ic-design-zero-ic',
+        '--excite',
+    ])
+    assert check_args(parse_args()) is False
+
+
 def test_direct_five_switch_waits_outside_live_state_window(monkeypatch):
     monkeypatch.setattr(sys, 'argv', [
         'adaptive_paper_tdf_player.py',
@@ -2741,3 +2882,363 @@ def test_check_args_rejects_excite_outside_nonzero_ic(monkeypatch):
         ['adaptive_paper_tdf_player.py', '--profile', 'pulse', '--excite'],
     )
     assert check_args(parse_args()) is False
+
+
+# --- Professor's robust three-pulse shaper (set 2 robustness experiment) ---
+
+from nonzero_ic_shaper import solve_nonzero_ic_three_pulse_robust  # noqa: E402
+from adaptive_paper_tdf_player import precheck_three_pulse  # noqa: E402
+
+_W_NOM = 3.2895
+_VMAX_SET2 = 354.9
+_TP_SET2 = 1000.0 / _VMAX_SET2
+
+
+def _three_pulse_residual(solution, omega_true, x0, v0):
+    """Undamped residual amplitude (mm) after the last edge at omega_true."""
+    vmax = solution.move_duration_s and _VMAX_SET2
+    events = []
+    for t, a in zip(solution.impulse_times_s, solution.amplitudes):
+        events += [(t, a * vmax), (t + solution.move_duration_s, -a * vmax)]
+    tf = max(t for t, _ in events)
+    p = x0 * math.cos(omega_true * tf) + v0 / omega_true * math.sin(omega_true * tf)
+    q = -x0 * math.sin(omega_true * tf) + v0 / omega_true * math.cos(omega_true * tf)
+    for t, du in events:
+        r = omega_true * (tf - t)
+        p += -du / omega_true * math.sin(r)
+        q += -du / omega_true * math.cos(r)
+    return math.hypot(p, q)
+
+
+def test_three_pulse_zero_ic_is_zvd():
+    s = solve_nonzero_ic_three_pulse_robust(
+        initial_swing_mm=0.0, initial_payload_velocity_mm_s=0.0,
+        maximum_speed_mm_s=_VMAX_SET2, omega_n_rad_s=_W_NOM,
+        move_duration_s=_TP_SET2)
+    period = 2.0 * math.pi / _W_NOM
+    assert s.amplitudes == pytest.approx((0.25, 0.5, 0.25), abs=1e-9)
+    assert s.impulse_times_s == pytest.approx((0.0, period / 2, period), abs=1e-9)
+
+
+def test_three_pulse_set2_design_is_admissible_and_robust():
+    x0, v0 = 15.0, 85.46
+    s = solve_nonzero_ic_three_pulse_robust(
+        initial_swing_mm=x0, initial_payload_velocity_mm_s=v0,
+        maximum_speed_mm_s=_VMAX_SET2, omega_n_rad_s=_W_NOM,
+        move_duration_s=_TP_SET2)
+    assert min(s.amplitudes) >= 0.0
+    assert sum(s.amplitudes) == pytest.approx(1.0, abs=1e-12)
+    assert s.is_forward_only
+    assert s.shortest_segment_s >= 0.4
+    assert s.impulse_times_s == pytest.approx((0.0, 1.1115, 2.2091), abs=2e-4)
+    assert s.amplitudes == pytest.approx((0.3963, 0.4247, 0.1790), abs=2e-4)
+    # Zero residual at the design frequency and the expected ~second-order
+    # growth away from it (cf. the non-robust two-switch, first order).
+    assert _three_pulse_residual(s, _W_NOM, x0, v0) < 1e-6
+    two = solve_nonzero_ic_shaper(
+        initial_swing_mm=x0, initial_payload_velocity_mm_s=v0,
+        maximum_speed_mm_s=_VMAX_SET2, omega_n_rad_s=_W_NOM,
+        move_duration_s=_TP_SET2, allow_separated_pulses=True)
+    for ratio in (0.95, 1.05):
+        robust = _three_pulse_residual(s, _W_NOM * ratio, x0, v0)
+        assert robust < 0.25 * two_switch_residual(two, _W_NOM * ratio, x0, v0)
+
+
+def two_switch_residual(two, omega_true, x0, v0):
+    shim = SimpleNamespace(
+        impulse_times_s=(0.0, two.switch_time_s), amplitudes=(two.A0, two.A1),
+        move_duration_s=_TP_SET2)
+    return _three_pulse_residual(shim, omega_true, x0, v0)
+
+
+def test_three_pulse_large_ic_has_no_admissible_solution():
+    # (200 mm, 600 mm/s) lies outside the cancellable disk (2 vmax/w)|sin(w Tp/2)|, so no
+    # shaper of this pulse length can cancel it. (49.5, 162.8), used before, does have a
+    # root (T2 = 6.29 s) that the old two-period seed grid missed.
+    with pytest.raises(ValueError, match='no admissible robust three-pulse'):
+        solve_nonzero_ic_three_pulse_robust(
+            initial_swing_mm=200.0, initial_payload_velocity_mm_s=600.0,
+            maximum_speed_mm_s=_VMAX_SET2, omega_n_rad_s=_W_NOM,
+            move_duration_s=_TP_SET2)
+
+
+def test_three_pulse_finds_roots_beyond_two_periods():
+    # XV at 6 deg, 45 deg phase (set 2 at vmax 375, xf 1000): the only admissible root has
+    # T2 of about 3.4 periods; the old seed grid stopped at two periods and missed it.
+    vmax, amp = 375.0, 900.0 * math.sin(math.radians(6.0))
+    shaper = solve_nonzero_ic_three_pulse_robust(
+        initial_swing_mm=amp * math.cos(math.pi / 4),
+        initial_payload_velocity_mm_s=amp * _W_NOM * math.sin(math.pi / 4),
+        maximum_speed_mm_s=vmax, omega_n_rad_s=_W_NOM, move_duration_s=1000.0 / vmax)
+    assert shaper.impulse_times_s[2] * _W_NOM / (2 * math.pi) > 2.0
+    assert min(shaper.amplitudes) >= 0.0
+    assert shaper.shortest_segment_s >= 0.4 - 1e-9
+    assert abs(shaper.terminal_position_residual_mm) < 1e-5
+    assert abs(shaper.derivative_condition_error) < 1e-7
+
+
+def test_three_pulse_rejects_full_period_pulse():
+    with pytest.raises(ValueError, match='singular'):
+        solve_nonzero_ic_three_pulse_robust(
+            initial_swing_mm=10.0, initial_payload_velocity_mm_s=10.0,
+            maximum_speed_mm_s=300.0, omega_n_rad_s=_W_NOM,
+            move_duration_s=2.0 * math.pi / _W_NOM)
+
+
+def _set2_argv(*extra):
+    return [
+        'adaptive_paper_tdf_player.py',
+        '--profile', 'nonzero-ic', '--axis', 'x',
+        '--target-distance-mm', '1000', '--vmax-mm-s', str(_VMAX_SET2),
+        '--max-travel-mm', '1150', '--workspace-min-mm', '0',
+        '--workspace-max-mm', '1150', '--workspace-margin-mm', '5',
+        '--nonzero-ic-max-command-speed-mm-s', str(_VMAX_SET2),
+        '--no-nonzero-ic-adaptive-frequency',
+        '--nonzero-ic-omega-rad-s', str(_W_NOM),
+        '--nonzero-ic-direct-state-start', '--no-nonzero-ic-start-at-peak',
+        '--nonzero-ic-direct-target-swing-mm', '15.0',
+        '--nonzero-ic-direct-target-velocity-mm-s', '85.5',
+        '--nonzero-ic-direct-swing-tolerance-mm', '1.5',
+        '--nonzero-ic-direct-velocity-tolerance-mm-s', '6.6',
+        '--nonzero-ic-direct-use-target-state',
+        '--controller-timed-profile', '--excite',
+        '--excite-omega-rad-s', '4.40',
+        *extra,
+    ]
+
+
+def test_check_args_accepts_three_pulse_set2_run(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', _set2_argv('--nonzero-ic-three-pulse-professor'))
+    args = parse_args()
+    assert check_args(args) is True
+    assert fixed_model_delay_s(args) == 0.0
+    design = precheck_three_pulse(args)
+    assert design is not None and min(design.amplitudes) >= 0.0
+
+
+def test_check_args_rejects_three_pulse_with_two_switch(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', _set2_argv(
+        '--nonzero-ic-three-pulse-professor', '--nonzero-ic-two-switch-professor'))
+    assert check_args(parse_args()) is False
+
+
+def test_precheck_refuses_infeasible_three_pulse_target(monkeypatch):
+    argv = _set2_argv('--nonzero-ic-three-pulse-professor')
+    argv[argv.index('--nonzero-ic-direct-target-swing-mm') + 1] = '200.0'
+    argv[argv.index('--nonzero-ic-direct-target-velocity-mm-s') + 1] = '600.0'
+    monkeypatch.setattr(sys, 'argv', argv)
+    args = parse_args()
+    assert check_args(args) is True
+    with pytest.raises(ValueError):
+        precheck_three_pulse(args)
+
+
+def test_direct_three_pulse_schedule_uses_target_state_and_design_omega(monkeypatch):
+    player = _direct_two_switch_player(monkeypatch, [], 15.4, 86.0)
+    # Re-point the fake player at the set 2 three-pulse configuration:
+    # measured on a 0.5 m rope (excite omega 4.40), designed at 0.9 m.
+    monkeypatch.setattr(sys, 'argv', _set2_argv('--nonzero-ic-three-pulse-professor'))
+    player.args = parse_args()
+    player.vmax_abs_mm_s = _VMAX_SET2
+    player.tf = _TP_SET2
+    player._three_pulse_cache = {}
+    player._solve_three_pulse = MethodType(
+        AdaptivePaperTdfPlayer._solve_three_pulse, player)
+
+    AdaptivePaperTdfPlayer._configure_nonzero_ic_schedule(
+        player, state_capture_wall_override=100.0)
+
+    assert player.schedule.source == 'nonzero_ic_three_pulse_professor'
+    assert player.nonzero_ic_initial_swing_mm == pytest.approx(15.0)
+    assert player.nonzero_ic_initial_payload_velocity_mm_s == pytest.approx(85.5)
+    assert player.nonzero_ic_used_omega_rad_s == pytest.approx(_W_NOM)
+    solution = player.nonzero_ic_three_pulse_solution
+    assert solution is not None and solution.omega_n_rad_s == pytest.approx(_W_NOM)
+    speeds = [speed for _, speed in player.nonzero_ic_profile_events]
+    assert min(speeds) >= 0.0 and max(speeds) <= _VMAX_SET2 + 1e-6
+    assert speeds[-1] == pytest.approx(0.0, abs=1e-9)
+    assert len(player._three_pulse_cache) == 1
+
+
+def test_check_args_three_pulse_requires_target_state(monkeypatch):
+    argv = [a for a in _set2_argv('--nonzero-ic-three-pulse-professor')
+            if a != '--nonzero-ic-direct-use-target-state']
+    monkeypatch.setattr(sys, 'argv', argv)
+    assert check_args(parse_args()) is False
+
+
+def test_three_pulse_precheck_uses_the_shaper_omega_override(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', _set2_argv(
+        '--nonzero-ic-three-pulse-professor', '--nonzero-ic-shaper-omega-rad-s', '3.0'))
+    args = parse_args()
+    assert check_args(args) is True
+    assert precheck_three_pulse(args).omega_n_rad_s == pytest.approx(3.0)
+
+
+from nonzero_ic_shaper import phase_locked_activation_time  # noqa: E402
+
+
+def _free_swing(amplitude, omega, phase0, t):
+    return (amplitude * math.cos(omega * t + phase0),
+            -amplitude * omega * math.sin(omega * t + phase0))
+
+
+def test_phase_lock_lands_on_target_state():
+    omega = 3.2895
+    target_x, target_v = 66.5, 218.8
+    target_amp = math.hypot(target_x, target_v / omega)
+    for phase0 in np.linspace(-3.1, 3.1, 13):
+        x, v = _free_swing(target_amp, omega, phase0, 0.0)
+        t, amp, tamp = phase_locked_activation_time(
+            swing_mm=x, velocity_mm_s=v, sample_time_s=0.0, omega_rad_s=omega,
+            target_swing_mm=target_x, target_velocity_mm_s=target_v, earliest_time_s=0.0)
+        assert 0.0 <= t < 2 * math.pi / omega
+        assert amp == pytest.approx(target_amp) and tamp == pytest.approx(target_amp)
+        xt, vt = _free_swing(target_amp, omega, phase0, t)
+        assert xt == pytest.approx(target_x, abs=1e-9)
+        assert vt == pytest.approx(target_v, abs=1e-9)
+
+
+def test_phase_lock_respects_earliest_time_and_scales_with_amplitude():
+    omega = 3.2895
+    period = 2 * math.pi / omega
+    target_x, target_v = 66.5, 218.8
+    x, v = _free_swing(1.02 * math.hypot(target_x, target_v / omega), omega, 0.4, 0.0)
+    t0, amp, tamp = phase_locked_activation_time(
+        swing_mm=x, velocity_mm_s=v, sample_time_s=10.0, omega_rad_s=omega,
+        target_swing_mm=target_x, target_velocity_mm_s=target_v, earliest_time_s=10.0)
+    t1, _, _ = phase_locked_activation_time(
+        swing_mm=x, velocity_mm_s=v, sample_time_s=10.0, omega_rad_s=omega,
+        target_swing_mm=target_x, target_velocity_mm_s=target_v, earliest_time_s=t0 + 1e-6)
+    assert t1 == pytest.approx(t0 + period)
+    assert amp / tamp == pytest.approx(1.02)
+    xt, vt = _free_swing(amp, omega, 0.4, t0 - 10.0)
+    assert xt / target_x == pytest.approx(1.02) and vt / target_v == pytest.approx(1.02)
+
+
+def test_phase_lock_rejects_bad_inputs():
+    with pytest.raises(ValueError):
+        phase_locked_activation_time(
+            swing_mm=1.0, velocity_mm_s=1.0, sample_time_s=0.0, omega_rad_s=0.0,
+            target_swing_mm=1.0, target_velocity_mm_s=1.0, earliest_time_s=0.0)
+
+
+def test_player_phase_lock_schedules_target_crossing_and_waits_for_amplitude():
+    from adaptive_paper_tdf_player import (  # noqa: E402
+        AdaptivePaperTdfPlayer, NonzeroIcNotReady)
+    omega = 3.2895
+    target_x, target_v = 66.5, 218.8
+    target_amp = math.hypot(target_x, target_v / omega)
+
+    def make(amplitude):
+        logs = []
+        node = SimpleNamespace(
+            args=SimpleNamespace(
+                excite_omega_rad_s=omega, nonzero_ic_omega_rad_s=omega,
+                nonzero_ic_direct_fit_window_s=1.5, timed_profile_lead_s=0.15,
+                nonzero_ic_direct_target_swing_mm=target_x,
+                nonzero_ic_direct_target_velocity_mm_s=target_v,
+                nonzero_ic_direct_amplitude_tolerance_mm=1.0,
+                nonzero_ic_direct_phase_lock_window_s=10.0),
+            direction=1.0, get_logger=lambda: SimpleNamespace(info=logs.append))
+        ts = np.arange(0.0, 1.5, 0.01)
+        node.nonzero_ic_swing_samples = [
+            (float(t), 3.0 + amplitude * math.cos(omega * t)) for t in ts]
+        node.latest_payload_time = float(ts[-1])
+        node._phase_locked_activation_wall = MethodType(
+            AdaptivePaperTdfPlayer._phase_locked_activation_wall, node)
+        return node, ts[-1]
+
+    node, t_last = make(target_amp + 0.3)
+    before = time.monotonic()
+    activation = node._phase_locked_activation_wall(0.0, 0.014)
+    after = time.monotonic()
+    assert activation >= before + 0.164
+    # state of the true swing at the activation instant (sample time = call time)
+    for now in (before, after):
+        tau = activation - now
+        x = (target_amp + 0.3) * math.cos(omega * (t_last + tau))
+        v = -(target_amp + 0.3) * omega * math.sin(omega * (t_last + tau))
+        err = abs(math.atan2(-v / omega, x) - math.atan2(-target_v / omega, target_x))
+        assert err <= omega * (after - before) + 1e-6
+
+    node, _ = make(target_amp + 1.5)
+    with pytest.raises(NonzeroIcNotReady, match='amplitude'):
+        node._phase_locked_activation_wall(0.0, 0.014)
+
+
+def _damped_swing(amplitude, omega, sigma, phase0, t):
+    env = amplitude * math.exp(-sigma * t)
+    return (env * math.cos(omega * t + phase0),
+            env * (-sigma * math.cos(omega * t + phase0) - omega * math.sin(omega * t + phase0)))
+
+
+def test_damped_fixed_fit_recovers_current_state_and_undamped_fit_is_biased():
+    omega, zeta = 3.2895, 0.00336
+    sigma = zeta * omega
+    ts = np.arange(0.0, 1.5, 0.01)
+    samples = [(float(t), 2.0 + _damped_swing(94.0, omega, sigma, 0.3, t)[0]) for t in ts]
+    x_true, v_true = _damped_swing(94.0, omega, sigma, 0.3, ts[-1])
+    damped = fit_free_swing_at_fixed_frequency(samples, omega, sigma)
+    x, v = damped.oscillation_state_at(ts[-1])
+    assert x == pytest.approx(x_true, abs=1e-6) and v == pytest.approx(v_true, abs=1e-5)
+    # projecting forward follows the damped swing
+    x2, v2 = damped.oscillation_state_at(ts[-1] + 0.2)
+    x2t, v2t = _damped_swing(94.0, omega, sigma, 0.3, ts[-1] + 0.2)
+    assert x2 == pytest.approx(x2t, abs=1e-6) and v2 == pytest.approx(v2t, abs=1e-5)
+    undamped = fit_free_swing_at_fixed_frequency(samples, omega)
+    bias = undamped.amplitude_mm - 94.0 * math.exp(-sigma * ts[-1])
+    assert 0.5 < bias < 1.2          # the ~1 % amplitude bias the damped fit removes
+
+
+def test_damped_phase_lock_lands_on_target_direction_with_decayed_amplitude():
+    omega, sigma = 3.2895, 0.00336 * 3.2895
+    target_x, target_v = 66.5, 218.8
+    for phase0 in np.linspace(-3.0, 3.0, 9):
+        x, v = _damped_swing(95.0, omega, sigma, phase0, 0.0)
+        t, amp, tamp = phase_locked_activation_time(
+            swing_mm=x, velocity_mm_s=v, sample_time_s=0.0, omega_rad_s=omega,
+            target_swing_mm=target_x, target_velocity_mm_s=target_v,
+            earliest_time_s=0.0, decay_rate_1_s=sigma)
+        xt, vt = _damped_swing(95.0, omega, sigma, phase0, t)
+        ratio = amp / tamp
+        assert xt == pytest.approx(ratio * target_x, abs=1e-6)
+        assert vt == pytest.approx(ratio * target_v, abs=1e-5)
+        assert amp == pytest.approx(95.0 * math.exp(-sigma * t))
+
+
+def test_player_phase_lock_with_fit_zeta_uses_true_current_amplitude():
+    from adaptive_paper_tdf_player import (  # noqa: E402
+        AdaptivePaperTdfPlayer, NonzeroIcNotReady)
+    omega, zeta = 3.2895, 0.00336
+    sigma = zeta * omega
+    target_x, target_v = 66.5, 218.8
+    target_amp = math.hypot(target_x, (target_v + sigma * target_x) / omega)
+    ts = np.arange(0.0, 1.5, 0.01)
+
+    def node_for(current_amp, fit_zeta):
+        a0 = current_amp * math.exp(sigma * ts[-1])   # amplitude at t = 0 that decays to current_amp
+        node = SimpleNamespace(
+            args=SimpleNamespace(
+                excite_omega_rad_s=omega, nonzero_ic_omega_rad_s=omega,
+                nonzero_ic_direct_fit_window_s=1.5, timed_profile_lead_s=0.15,
+                nonzero_ic_direct_target_swing_mm=target_x,
+                nonzero_ic_direct_target_velocity_mm_s=target_v,
+                nonzero_ic_direct_amplitude_tolerance_mm=0.5,
+                nonzero_ic_direct_phase_lock_window_s=10.0,
+                nonzero_ic_direct_fit_zeta=fit_zeta),
+            direction=1.0, get_logger=lambda: SimpleNamespace(info=lambda *_: None))
+        node.nonzero_ic_swing_samples = [
+            (float(t), _damped_swing(a0, omega, sigma, 0.0, t)[0]) for t in ts]
+        node.latest_payload_time = float(ts[-1])
+        node._phase_locked_activation_wall = MethodType(
+            AdaptivePaperTdfPlayer._phase_locked_activation_wall, node)
+        return node
+
+    # true swing 0.9 mm below target: the damped fit sees it and waits ...
+    with pytest.raises(NonzeroIcNotReady, match='amplitude'):
+        node_for(target_amp - 0.9, zeta)._phase_locked_activation_wall(0.0, 0.014)
+    # ... the undamped fit over-reads the amplitude by ~0.8 mm and would fire
+    node_for(target_amp - 0.9, 0.0)._phase_locked_activation_wall(0.0, 0.014)
+    # on target, the damped fit fires
+    node_for(target_amp, zeta)._phase_locked_activation_wall(0.0, 0.014)

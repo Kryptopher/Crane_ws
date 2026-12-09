@@ -1,0 +1,30 @@
+--- xr_usb_serial_common.c.orig	2026-12-09 10:40:17.013902686 -0600
++++ xr_usb_serial_common.c	2026-12-09 10:40:17.014470677 -0600
+@@ -1307,7 +1307,7 @@
+ 		return 0;
+ }
+ 
+-static void xr_usb_gpio_set(struct gpio_chip *chip, unsigned int offset, int val)
++static int xr_usb_gpio_set(struct gpio_chip *chip, unsigned int offset, int val)
+ {
+ 	struct xr_usb_serial *xr_usb_serial = container_of(chip, struct xr_usb_serial, xr_gpio);
+ 	int rv, tmp;
+@@ -1316,7 +1316,8 @@
+ 	if (val)
+ 		rv = xr_usb_serial_set_reg(xr_usb_serial, xr_usb_serial->reg_map.uart_gpio_set_addr, tmp);
+ 	else
+-		rv = xr_usb_serial_set_reg(xr_usb_serial, xr_usb_serial->reg_map.uart_gpio_clr_addr, tmp);
++		rv = xr_usb_serial_set_reg(xr_usb_serial, xr_usb_serial->reg_map.uart_gpio_clr_addr, tmp);
++	return rv < 0 ? rv : 0;
+ }
+ 
+ static int xr_usb_gpio_dir_input(struct gpio_chip *chip, unsigned int offset)
+@@ -1773,7 +1774,7 @@
+ 		if (!xr_usb_serial->country_codes)
+ 			goto skip_countries;
+ 		xr_usb_serial->country_code_size = cfd->bLength - 4;
+-		memcpy(xr_usb_serial->country_codes, (u8 *)&cfd->wCountyCode0,
++		memcpy(xr_usb_serial->country_codes, (u8 *)&cfd->wCountryCode0,
+ 			   cfd->bLength - 4);
+ 		xr_usb_serial->country_rel_date = cfd->iCountryCodeRelDate;
+ 

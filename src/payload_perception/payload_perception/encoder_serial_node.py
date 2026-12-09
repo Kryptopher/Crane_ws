@@ -127,6 +127,10 @@ class EncoderSerialNode(Node):
     self.declare_parameter('rel_sign_x', 1.0)
     self.declare_parameter('rel_sign_y', 1.0)
     self.declare_parameter('stale_timeout_s', 0.025)
+    # Publish every serial sample as soon as it is parsed, instead of the newest
+    # one per publish_rate_hz timer tick. The timer then only runs at 10 Hz for
+    # diagnostics and stale-link handling.
+    self.declare_parameter('publish_on_sample', False)
 
     self._configured_port = str(self.get_parameter('serial_port').value)
     # Provisional; _open_serial_with_retry() picks and verifies the real port.
@@ -219,13 +223,20 @@ class EncoderSerialNode(Node):
       raise RuntimeError('python3-serial/pyserial is not installed')
 
     self._ser = self._open_serial_with_retry()
+    self._publish_on_sample = bool(self.get_parameter('publish_on_sample').value)
+    # _publish runs on the reader thread (publish_on_sample) and on the timer;
+    # it carries relative-velocity filter state, so one call at a time.
+    self._publish_lock = threading.Lock()
     self._reader = threading.Thread(target=self._read_loop, daemon=True)
     self._reader.start()
-    self._timer = self.create_timer(1.0 / self._publish_hz, self._publish)
+    timer_hz = 10.0 if self._publish_on_sample else self._publish_hz
+    self._timer = self.create_timer(1.0 / timer_hz, self._publish)
 
     self.get_logger().info(
       f'Arduino encoder serial ready port={self._port} baud={self._baud} '
-      f'@ {self._publish_hz:.1f} Hz deg/count={self._deg_per_count:.6f} '
+      + (' publishing every sample as it arrives,'
+         if self._publish_on_sample else f' @ {self._publish_hz:.1f} Hz')
+      + f' deg/count={self._deg_per_count:.6f} '
       f'({self._counts_per_rev} counts/rev, '
       f'unwrap={"on" if self._unwrap_counts else "off"}, '
       f'L={self._rope_length_m:.2f} m)')
@@ -451,6 +462,8 @@ class EncoderSerialNode(Node):
           rx_mono,
           self._serial_lines,
         ))
+      if self._publish_on_sample:
+        self._publish()
 
   def _map_device_sample_time(
     self, sequence: float, sample_us: float, rx_mono: float
@@ -655,6 +668,12 @@ class EncoderSerialNode(Node):
     return msg
 
   def _publish(self):
+    # Created on first use so nodes built without __init__ (tests) work too.
+    lock = self.__dict__.setdefault('_publish_lock', threading.Lock())
+    with lock:
+      self._publish_unlocked()
+
+  def _publish_unlocked(self):
     now = time.monotonic()
     with self._lock:
       arduino_ms = self._arduino_ms

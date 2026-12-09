@@ -136,12 +136,12 @@ def shade_phases(axis, data: pd.DataFrame) -> None:
         groups = (
             ('excitation', ('excite', 'wait_id_peak'), '#dbeafe'),
             (
-                'known-model phase wait'
+                'known-model wait'
                 if fixed_model_method else 'ID phase',
                 ('id_hold', 'wait_peak', 'arm_profile', 'armed_profile'),
                 '#fef3c7',
             ),
-            ('input shaping', ('maneuver',), '#dcfce7'),
+            ('shaping', ('maneuver',), '#dcfce7'),
             ('residual', ('residual',), '#f3e8ff'),
         )
         for label, names, color in groups:
@@ -348,7 +348,11 @@ def make_summary(data: pd.DataFrame, csv_path: Path) -> dict:
     return summary
 
 
-def plot_run(data: pd.DataFrame, output: Path) -> None:
+def plot_run(
+    data: pd.DataFrame,
+    output: Path,
+    axis_limits: dict[str, tuple[float, float]] | None = None,
+) -> None:
     run_time = finite_series(data, 'run_time_sec')
     angle_name = angle_column(data)
     angle_offset_deg = swing_demean_offset(data, angle_name)
@@ -393,6 +397,17 @@ def plot_run(data: pd.DataFrame, output: Path) -> None:
     for axis in axes:
         axis.axhline(0.0, color='black', lw=0.7, alpha=0.4)
         axis.grid(True, alpha=0.25)
+    if axis_limits:
+        for axis in axes[:3]:
+            if 'run_time' in axis_limits:
+                axis.set_xlim(*axis_limits['run_time'])
+        if 'residual_time' in axis_limits:
+            axes[3].set_xlim(*axis_limits['residual_time'])
+        for axis, key in zip(
+            axes, ('position', 'velocity', 'swing', 'residual_swing')
+        ):
+            if key in axis_limits:
+                axis.set_ylim(*axis_limits[key])
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=200, bbox_inches='tight')
     plt.close(fig)
@@ -403,6 +418,12 @@ def main() -> int:
     parser.add_argument('csv_path')
     parser.add_argument('--output', default='')
     parser.add_argument('--summary', default='')
+    parser.add_argument('--run-time-limits', nargs=2, type=float)
+    parser.add_argument('--residual-time-limits', nargs=2, type=float)
+    parser.add_argument('--position-limits', nargs=2, type=float)
+    parser.add_argument('--velocity-limits', nargs=2, type=float)
+    parser.add_argument('--swing-limits', nargs=2, type=float)
+    parser.add_argument('--residual-swing-limits', nargs=2, type=float)
     args = parser.parse_args()
 
     csv_path = Path(args.csv_path).expanduser().resolve()
@@ -420,10 +441,22 @@ def main() -> int:
     if data.empty:
         print(f'Cannot plot CSV without rows: {csv_path}')
         return 2
-    plot_run(data, output)
+    axis_limits = {
+        key: tuple(value)
+        for key, value in (
+            ('run_time', args.run_time_limits),
+            ('residual_time', args.residual_time_limits),
+            ('position', args.position_limits),
+            ('velocity', args.velocity_limits),
+            ('swing', args.swing_limits),
+            ('residual_swing', args.residual_swing_limits),
+        )
+        if value is not None
+    }
+    plot_run(data, output, axis_limits)
     svg_output = output if output.suffix.lower() == '.svg' else output.with_suffix('.svg')
     if svg_output != output:
-        plot_run(data, svg_output)
+        plot_run(data, svg_output, axis_limits)
     summary = make_summary(data, csv_path)
     summary['plot'] = str(output)
     summary['plot_svg'] = str(svg_output)
