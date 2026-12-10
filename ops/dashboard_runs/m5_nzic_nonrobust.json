@@ -1,0 +1,18 @@
+{
+  "name": "5 · NZIC non-robust (two-switch) · 1000 mm @ 375 mm/s",
+  "description": "IC-aware two-switch shaper started from a phase-locked 6° swing (paper set 2 nominal state).",
+  "setup": "Rope 0.9 m (launch with rope_length_m:=0.9). Cart at x = 20–40 mm, payload hanging still. Swing-up pumps to about 6.2°, then the move starts at a phase-locked 6° swing.",
+  "script": "~/crane_ws/ops/dashboard_runs/scripts/run_nzic_nonrobust.sh",
+  "summary_glob": "~/crane_ws/log/pc_compare/L090/methods_x1000_v375/runs/nzic_nonrobust_{tag}_summary.json",
+  "reference": {
+    "label": "Paper (Jetson, 100 Hz, 3 runs)",
+    "residual_10s_p2p_deg": [
+      0.146,
+      0.409
+    ],
+    "residual_10s_rms_demeaned_deg": [
+      0.04,
+      0.127
+    ]
+  }
+}

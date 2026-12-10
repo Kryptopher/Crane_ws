@@ -1,0 +1,7 @@
+{
+  "name": "1 · Unshaped pulse · 1000 mm @ 375 mm/s",
+  "description": "Baseline: step to 375 mm/s, hold, step to zero. No shaping.",
+  "setup": "Rope 0.9 m (launch with rope_length_m:=0.9). Cart at x = 20–40 mm, payload hanging still (starts from rest).",
+  "script": "~/crane_ws/ops/dashboard_runs/scripts/run_pulse.sh",
+  "summary_glob": "~/crane_ws/log/pc_compare/L090/methods_x1000_v375/runs/pulse_{tag}_summary.json"
+}
