@@ -24,7 +24,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Hard limits for generated trajectories (crane frame, mm). The paper moves use
 # up to 375 mm/s; the tracking tests ran 300 mm/s and 3 m/s^2 cleanly.
-MAX_SPEED_MM_S = 400.0
+# Each motor drives one belt at vx+vy or vx-vy (H-frame), so a diagonal move
+# needs more belt speed than the cart speed. The motors top out at 2800 RPM =
+# 1167 mm/s of belt; keep 10% in hand.
+MAX_SPEED_MM_S = 1000.0
+MAX_BELT_MM_S = 1050.0
 MAX_ACCEL_MM_S2 = 3000.0
 MAX_DURATION_S = 300.0
 SAMPLE_DT_S = 0.01
@@ -294,6 +298,7 @@ def generate_trajectory(spec: Dict[str, Any], start_m: Tuple[float, float],
     vx = [1e3 * (xs[i + 1] - xs[i]) / dt for i in range(len(xs) - 1)] + [0.0]
     vy = [1e3 * (ys[i + 1] - ys[i]) / dt for i in range(len(ys) - 1)] + [0.0]
     speeds = [math.hypot(a, b) for a, b in zip(vx, vy)]
+    belts = [max(abs(a + b), abs(a - b)) for a, b in zip(vx, vy)]
     accels = [math.hypot(vx[i + 1] - vx[i], vy[i + 1] - vy[i]) / dt
               for i in range(len(vx) - 2)] or [0.0]
     stats = {
@@ -301,6 +306,7 @@ def generate_trajectory(spec: Dict[str, Any], start_m: Tuple[float, float],
         'duration_s': round(times[-1], 3),
         'rows': len(times),
         'max_speed_mm_s': round(max(speeds), 1),
+        'max_belt_mm_s': round(max(belts), 1),
         'max_accel_mm_s2': round(max(accels), 0),
         'x_range_m': [round(min(xs), 4), round(max(xs), 4)],
         'y_range_m': [round(min(ys), 4), round(max(ys), 4)],
@@ -311,6 +317,10 @@ def generate_trajectory(spec: Dict[str, Any], start_m: Tuple[float, float],
         problems.append(
             f'peak speed {stats["max_speed_mm_s"]:.0f} mm/s > {MAX_SPEED_MM_S:.0f} '
             '(lengthen the period or shrink the shape)')
+    if stats['max_belt_mm_s'] > MAX_BELT_MM_S:
+        problems.append(
+            f'peak motor belt speed {stats["max_belt_mm_s"]:.0f} mm/s > {MAX_BELT_MM_S:.0f} '
+            '(diagonal motion loads one motor with |vx|+|vy|; slow down or rotate the shape)')
     if stats['max_accel_mm_s2'] > MAX_ACCEL_MM_S2:
         problems.append(
             f'peak acceleration {stats["max_accel_mm_s2"]:.0f} mm/s² > '

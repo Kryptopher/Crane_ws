@@ -136,3 +136,17 @@ def test_classify_setup():
         {'device_rate_hz': 200.0})
     assert fast['kind'] == 'fast'
     assert dt.classify_setup({}, {})['kind'] == 'unknown'
+
+
+def test_belt_speed_limit_depends_on_direction():
+    # Same cart speed (~850 mm/s peak): along X each belt runs at cart speed,
+    # on the diagonal one belt needs |vx|+|vy| = sqrt(2) times that.
+    spec = {'shape': 'line', 'length_mm': 400.0, 'period_s': 1.5, 'cycles': 1,
+            'ramp_s': 0.5}
+    along_x = dt.generate_trajectory(dict(spec, angle_deg=0.0), (0.55, 0.55),
+                                     workspace_m=1.1)
+    diagonal = dt.generate_trajectory(dict(spec, angle_deg=45.0), (0.55, 0.55),
+                                      workspace_m=1.1)
+    assert along_x.stats['max_speed_mm_s'] > 400.0
+    assert not any('belt' in p for p in along_x.problems)
+    assert any('belt' in p for p in diagonal.problems)
