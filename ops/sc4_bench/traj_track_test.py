@@ -354,7 +354,7 @@ def score(path) -> str:
     dt = np.diff(t)
     rate = 1.0 / np.median(dt)
     # best-fit lag: shift the reference later by tau, minimise RMS error
-    taus = np.arange(0, 0.040, 0.0005)
+    taus = np.arange(-0.020, 0.040, 0.0005)
     rms = []
     for tau in taus:
         x_s = np.interp(t - tau, t, d.ref_x_mm)

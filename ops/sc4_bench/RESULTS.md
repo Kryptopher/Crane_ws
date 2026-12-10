@@ -109,3 +109,21 @@ Findings:
 | 2 | parallel I/O, queue 6 | 0 errors. Read 2.6/4.2 ms vs 3.3/5.5 before; the E-stop read makes node B's job 3 transactions |
 | 3 | + 921600 | read 1.1-1.9 ms. **242 MV_FULL drops: JOG started while a MISSION move was still running** (the velocity commands queued behind the position move). Not related to the baud rate |
 | 4 | + 200 Hz, velocity every cycle | read about 1.8 ms. **Buffer full about 60 ms after the payload stabilizer finished**: TRAJ kept writing the same zero every cycle. Led to `velocity_write_on_change` |
+| 5 | step 4 + `velocity_write_on_change:=true` | 1994 writes sent, 7246 skipped, 0 errors, buffers 14 through homing, moves, jog and a stabilizer run. Fixes the step 4 problem |
+
+## 5. Tracking a continuously changing trajectory (2026-12-10, `traj_track_test.py`)
+
+Reference: 60.5 s of X and Y sine sweeps (0.9 → 3 Hz), small circles at varying speed, and a 0.9–4 Hz multisine. It stays within 70 mm of the start, at ≤ 300 mm/s and ≤ 3 m/s². The script streams it on `/traj_cmd` at 500 Hz. It logs the controller's cart position every cycle and fits the delay that best lines the cart up with the reference. Payload on, L ≈ 0.9 m. Raw logs: PC `~/crane_port/sc4_bench/results/track/`.
+
+| run | controller settings | lag | error RMS / max | RMS with lag removed | cycle p99 / max | write drops | end offset x, y |
+|---|---|---|---|---|---|---|---|
+| A | default: 100 Hz, sequential, 230400 | 19.0 ms | 2.70 / 6.25 mm | 0.24 mm | 16.2 / 16.7 ms | 0 | −0.16, −0.22 mm |
+| B | 200 Hz, parallel, queue 6, 921600, write on change | 10.0 ms | 1.46 / 3.40 mm | 0.15 mm | 7.4 / 7.9 ms | 0 | −0.30, −0.05 mm |
+| C | as B at 250 Hz | 10.5 ms | 1.70 / 4.06 mm | 0.83 mm | 7.3 / 7.8 ms | **202 (motor A)** | 1.05, −0.67 mm |
+| D | as B, reference streamed 10 ms early | −0.5 ms | 0.51 / 1.02 mm | 0.50 mm | 7.4 / 8.6 ms | 0 | −0.30, 0.58 mm |
+
+Findings:
+- **On a continuously changing trajectory the error is almost entirely delay.** Removing the best-fit lag leaves 0.15–0.24 mm RMS in A and B.
+- **200 Hz with overlapped I/O at 921600 halves the delay (19 → 10 ms) and the error (2.70 → 1.46 mm RMS).** The 100 Hz loop's irregular cycles (up to 16.7 ms) account for much of A's 19 ms, more than the bench's 11 ms estimate.
+- **250 Hz overflows motor A's 16-move buffer** when every cycle carries a new velocity: 202 commands dropped, causing drift. Motor B stayed at 14 free. **200 Hz is the practical limit** for streamed, continuously changing commands.
+- **Lead compensation works.** Streaming the reference 10 ms early removes the lag. The error drops to 0.51 mm RMS, about 5× better than today, and what's left is slow drift, because the stream sends velocity only. A position-correction term in the streamer would remove that drift.
