@@ -91,6 +91,8 @@ def generate_launch_description():
         DeclareLaunchArgument('controller_rt', default_value='false'),
         DeclareLaunchArgument('encoder_rt', default_value='false'),
         DeclareLaunchArgument('encoder_publish_on_sample', default_value='false'),
+        DeclareLaunchArgument('encoder_device_rate_hz', default_value='0.0'),
+        DeclareLaunchArgument('encoder_rel_vel_ema_ref_dt_s', default_value='0.0'),
         DeclareLaunchArgument(
             'rope_length_m',
             default_value=_encoder_rope_length_default(
@@ -154,6 +156,8 @@ def generate_launch_description():
                 'controller_rt': LaunchConfiguration('controller_rt'),
                 'encoder_rt': LaunchConfiguration('encoder_rt'),
                 'encoder_publish_on_sample': LaunchConfiguration('encoder_publish_on_sample'),
+                'encoder_device_rate_hz': LaunchConfiguration('encoder_device_rate_hz'),
+                'encoder_rel_vel_ema_ref_dt_s': LaunchConfiguration('encoder_rel_vel_ema_ref_dt_s'),
                 'start_logger': LaunchConfiguration('start_logger'),
                 'oak_ip': LaunchConfiguration('oak_ip'),
                 'marker_size': LaunchConfiguration('marker_size'),

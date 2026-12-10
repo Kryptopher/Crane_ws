@@ -107,6 +107,14 @@ def generate_launch_description():
             description='Encoder node publishes every serial sample as it arrives '
                         'instead of the newest one per 100 Hz timer tick.'),
         DeclareLaunchArgument(
+            'encoder_device_rate_hz', default_value='0.0',
+            description='Ask the payload encoder Mega for 100 or 200 Hz '
+                        '(rate-switchable firmware); 0 leaves its default.'),
+        DeclareLaunchArgument(
+            'encoder_rel_vel_ema_ref_dt_s', default_value='0.0',
+            description='Keep the relative-velocity filter time constant it '
+                        'has at this sample period (0.01 at 200 Hz); 0 = off.'),
+        DeclareLaunchArgument(
             'encoder_rt', default_value='false',
             description='Run encoder_serial_node at SCHED_FIFO priority 45.'),
         DeclareLaunchArgument(
@@ -268,6 +276,14 @@ def generate_launch_description():
                     'publish_on_sample': ParameterValue(
                         LaunchConfiguration('encoder_publish_on_sample'),
                         value_type=bool,
+                    ),
+                    'device_rate_hz': ParameterValue(
+                        LaunchConfiguration('encoder_device_rate_hz'),
+                        value_type=float,
+                    ),
+                    'rel_vel_ema_ref_dt_s': ParameterValue(
+                        LaunchConfiguration('encoder_rel_vel_ema_ref_dt_s'),
+                        value_type=float,
                     ),
                 },
             ],

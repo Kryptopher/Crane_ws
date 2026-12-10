@@ -25,6 +25,7 @@ def _velocity_only_node(alpha=0.35):
     node._last_raw_rel_vel = None
     node._rel_vel_min_dt_s = 0.003
     node._rel_vel_alpha = alpha
+    node._rel_vel_ref_dt_s = 0.0
     return node
 
 
@@ -78,6 +79,7 @@ def test_publish_uses_serial_receive_time_and_does_not_repeat_pose(monkeypatch):
     node._encoder_sample_us = float('nan')
     node._device_timestamp_active = False
     node._dropped_queued_samples = 0
+    node._device_period_us = float('nan')
     node._publish_tick_count = 0
     node._stale_timeout_s = 0.5
     node._sample_queue = deque([(
@@ -133,6 +135,7 @@ def test_publish_fifo_preserves_samples_when_serial_and_timer_ticks_cross(
     node._encoder_sample_us = float('nan')
     node._device_timestamp_active = False
     node._dropped_queued_samples = 0
+    node._device_period_us = float('nan')
     node._publish_tick_count = 0
     node._stale_timeout_s = 0.5
     node._sample_queue = deque([
@@ -175,6 +178,9 @@ def _timestamp_only_node():
     node._device_anchor_mono = 0.0
     node._device_clock_pll_gain = 0.002
     node._device_clock_max_correction_s = 50e-6
+    node._device_period_us = float('nan')
+    node._device_rate_confirmed = False
+    node._device_rate_sent_mono = 0.0
     return node
 
 
@@ -199,3 +205,93 @@ def test_device_sample_timestamp_unwraps_micros_rollover():
 
     assert first == pytest.approx(30.0)
     assert second - first == pytest.approx(0.005, abs=1e-5)
+
+
+def test_relative_velocity_ema_keeps_time_constant_at_higher_rate():
+    def step_response(dt, ref_dt):
+        # Payload at rest until t = 10 ms, then moving at 1 m/s: the filtered
+        # velocity at 100 ms is 1 - (1 - alpha)^9 at 100 Hz.
+        node = _velocity_only_node(alpha=0.35)
+        node._rel_vel_ref_dt_s = ref_dt
+        out = None
+        for k in range(int(round(0.1 / dt)) + 1):
+            t = k * dt
+            out, _ = node._payload_relative_velocity(
+                t, (max(0.0, t - 0.01), 0.0, 0.0))
+        return out[0]
+
+    at_100 = step_response(0.01, 0.0)
+    assert step_response(0.01, 0.01) == pytest.approx(at_100)
+    assert at_100 == pytest.approx(1.0 - 0.65 ** 9)
+    assert step_response(0.005, 0.01) == pytest.approx(at_100)
+    # Without rescaling the 200 Hz filter settles noticeably faster.
+    assert step_response(0.005, 0.0) > at_100 + 0.01
+
+
+class _Serial:
+    def __init__(self):
+        self.writes = []
+
+    def write(self, data):
+        self.writes.append(data)
+
+
+class _Logger:
+    def info(self, *a, **k):
+        pass
+
+    def warning(self, *a, **k):
+        pass
+
+
+def _rate_node(rate_hz):
+    node = _timestamp_only_node()
+    node._device_rate_hz = rate_hz
+    node._device_rate_cmd = {100.0: b'S', 200.0: b'F'}.get(rate_hz)
+    node._ser = _Serial()
+    node.get_logger = lambda: _Logger()
+    return node
+
+
+def _feed(node, start_seq, start_us, period_us, start_t, n):
+    for i in range(n):
+        t = start_t + i * period_us * 1e-6
+        node._map_device_sample_time(
+            start_seq + i, start_us + i * period_us, t)
+        node._service_device_rate(t)
+    return start_seq + n, start_us + n * period_us, start_t + n * period_us * 1e-6
+
+
+def test_device_rate_is_requested_and_confirmed():
+    node = _rate_node(200.0)
+    seq, us, t = _feed(node, 0, 1_000_000, 10_000, 5.0, 20)
+    assert node._ser.writes == [b'F']
+    assert not node._device_rate_confirmed
+    _feed(node, seq, us, 5_000, t, 400)
+    assert node._device_rate_confirmed
+    assert node._device_period_us == pytest.approx(5_000, rel=0.01)
+    assert node._ser.writes == [b'F']
+
+
+def test_device_rate_is_resent_when_firmware_ignores_it():
+    node = _rate_node(200.0)
+    _feed(node, 0, 1_000_000, 10_000, 5.0, 250)
+    assert not node._device_rate_confirmed
+    assert node._ser.writes == [b'F', b'F', b'F']
+
+
+def test_device_rate_rerequested_after_mega_restart():
+    node = _rate_node(200.0)
+    seq, us, t = _feed(node, 0, 1_000_000, 10_000, 5.0, 5)
+    seq, us, t = _feed(node, seq, us, 5_000, t, 400)
+    assert node._device_rate_confirmed
+    # Restart: sequence and micros start over at the boot-default 100 Hz.
+    _feed(node, 0, 500_000, 10_000, t + 2.0, 5)
+    assert not node._device_rate_confirmed
+    assert node._ser.writes == [b'F', b'F']
+
+
+def test_device_rate_zero_sends_nothing():
+    node = _rate_node(0.0)
+    _feed(node, 0, 1_000_000, 10_000, 5.0, 300)
+    assert node._ser.writes == []

@@ -106,6 +106,7 @@ DIAG_FIELDS = (
   'encoder_sample_us',
   'device_timestamp_active',
   'dropped_queued_samples',
+  'device_period_us',
 )
 
 
@@ -131,6 +132,16 @@ class EncoderSerialNode(Node):
     # one per publish_rate_hz timer tick. The timer then only runs at 10 Hz for
     # diagnostics and stale-link handling.
     self.declare_parameter('publish_on_sample', False)
+    # Ask the Mega for a sample rate (needs the rate-switchable firmware in
+    # ops/payload_encoder_firmware): 0 = leave it at its boot default
+    # (100 Hz), 100 or 200 = command that rate and re-send until the
+    # measured device sample period matches.
+    self.declare_parameter('device_rate_hz', 0.0)
+    # rel_vel_ema_alpha is a per-sample weight, so its time constant scales
+    # with the sample period. With a reference dt > 0 the weight is rescaled
+    # per sample to keep the time constant it has at that dt
+    # (alpha_eff = 1 - (1 - alpha)^(dt / ref_dt)). 0 = constant weight.
+    self.declare_parameter('rel_vel_ema_ref_dt_s', 0.0)
 
     self._configured_port = str(self.get_parameter('serial_port').value)
     # Provisional; _open_serial_with_retry() picks and verifies the real port.
@@ -156,6 +167,16 @@ class EncoderSerialNode(Node):
       1.0 if float(self.get_parameter('rel_sign_y').value) >= 0.0 else -1.0)
     self._stale_timeout_s = max(
       0.005, float(self.get_parameter('stale_timeout_s').value))
+    rate = float(self.get_parameter('device_rate_hz').value)
+    if rate not in (0.0, 100.0, 200.0):
+      raise ValueError('device_rate_hz must be 0, 100 or 200')
+    self._device_rate_hz = rate
+    self._device_rate_cmd = {100.0: b'S', 200.0: b'F'}.get(rate)
+    self._device_rate_sent_mono = 0.0
+    self._device_rate_confirmed = False
+    self._device_period_us = float('nan')
+    self._rel_vel_ref_dt_s = max(
+      0.0, float(self.get_parameter('rel_vel_ema_ref_dt_s').value))
 
     self._lock = threading.Lock()
     self._stop = threading.Event()
@@ -462,8 +483,35 @@ class EncoderSerialNode(Node):
           rx_mono,
           self._serial_lines,
         ))
+      self._service_device_rate(rx_mono)
       if self._publish_on_sample:
         self._publish()
+
+  def _service_device_rate(self, now: float) -> None:
+    """Command the requested Mega sample rate until it is observed."""
+    if self._device_rate_cmd is None or self._device_rate_confirmed:
+      return
+    period = self._device_period_us
+    target_us = 1e6 / self._device_rate_hz
+    if (self._device_rate_sent_mono > 0.0 and math.isfinite(period)
+        and now - self._device_rate_sent_mono > 0.5
+        and abs(period - target_us) < 0.05 * target_us):
+      self._device_rate_confirmed = True
+      self.get_logger().info(
+        f'Encoder device rate confirmed: {1e6 / period:.1f} Hz '
+        f'(period {period:.0f} us)')
+      return
+    if now - self._device_rate_sent_mono >= 1.0:
+      if self._device_rate_sent_mono > 0.0:
+        self.get_logger().warning(
+          f'Encoder still at period {period:.0f} us after requesting '
+          f'{self._device_rate_hz:.0f} Hz; re-sending (firmware without '
+          'rate switching ignores this)', throttle_duration_sec=10.0)
+      try:
+        self._ser.write(self._device_rate_cmd)
+      except Exception as exc:
+        self.get_logger().warning(f'Encoder rate command failed: {exc}')
+      self._device_rate_sent_mono = now
 
   def _map_device_sample_time(
     self, sequence: float, sample_us: float, rx_mono: float
@@ -491,11 +539,20 @@ class EncoderSerialNode(Node):
       step_us = (raw_us - self._device_prev_raw_us) & 0xFFFFFFFF
       if step_us > 0x7FFFFFFF:
         reset = True
+      elif seq_step == 1:
+        prev = self._device_period_us
+        self._device_period_us = (
+          float(step_us) if not math.isfinite(prev)
+          else prev + 0.05 * (float(step_us) - prev))
 
     if reset:
       self._device_unwrapped_us = raw_us
       self._device_anchor_us = raw_us
       self._device_anchor_mono = rx_mono
+      # A Mega restart reverts it to its boot-default rate; ask again.
+      self._device_period_us = float('nan')
+      self._device_rate_confirmed = False
+      self._device_rate_sent_mono = 0.0
     else:
       self._device_unwrapped_us += step_us
 
@@ -605,6 +662,8 @@ class EncoderSerialNode(Node):
     vx, vy, vz = raw
     if self._prev_rel_vel is not None and self._rel_vel_alpha > 0.0:
       a = self._rel_vel_alpha
+      if self._rel_vel_ref_dt_s > 0.0 and a < 1.0:
+        a = 1.0 - (1.0 - a) ** (dt / self._rel_vel_ref_dt_s)
       vx = a * vx + (1.0 - a) * self._prev_rel_vel[0]
       vy = a * vy + (1.0 - a) * self._prev_rel_vel[1]
       vz = a * vz + (1.0 - a) * self._prev_rel_vel[2]
@@ -703,6 +762,7 @@ class EncoderSerialNode(Node):
       else:
         queued_sample = None
       dropped_queued_samples = self._dropped_queued_samples
+      device_period_us = self._device_period_us
       self._publish_tick_count += 1
       publish_auxiliary = self._publish_tick_count % 4 == 1
 
@@ -810,6 +870,7 @@ class EncoderSerialNode(Node):
         float(encoder_sample_us),
         1.0 if device_timestamp_active else 0.0,
         float(dropped_queued_samples),
+        float(device_period_us),
       ]
       self.pub_diag.publish(diag)
 
