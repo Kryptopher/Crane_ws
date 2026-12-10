@@ -485,6 +485,8 @@ void GantryController::shutdown_for_exit()
     traj_running_ = false;
     clear_traj_profile();
     move_in_progress_ = false;
+    deferred_move_ = false;
+    drive_stop_pending_ = false;
     current_mode_ = Mode::IDLE;
     jog_vx_ = 0.0;
     jog_vy_ = 0.0;
@@ -505,6 +507,24 @@ void GantryController::shutdown_for_exit()
 // ============================================================================
 // MAIN CONTROL LOOP (100Hz)
 // ============================================================================
+void GantryController::begin_drive_stop(const char * reason)
+{
+  // NodeStop(RAMP_AT_DECEL) flushes the drive move queue and ramps to zero
+  // at the active deceleration; it does not latch.
+  try {
+    node_a_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
+    node_b_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
+  } catch (...) {
+    error_count_++;
+  }
+  drive_stop_pending_ = true;
+  drive_stop_still_cycles_ = 0;
+  drive_stop_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  RCLCPP_WARN(get_logger(),
+    "%s during a MISSION move: stopping it (queue flushed); "
+    "commands resume once both axes are still", reason);
+}
+
 bool GantryController::drive_stop_wait_done()
 {
   if (!drive_stop_pending_) return true;
@@ -525,6 +545,14 @@ bool GantryController::drive_stop_wait_done()
   }
   drive_stop_pending_ = false;
   invalidate_velocity_write_cache();
+  if (deferred_move_) {
+    deferred_move_ = false;
+    if (current_mode_ == Mode::MISSION && homed_) {
+      start_mission_move(deferred_move_x_, deferred_move_y_);
+    } else {
+      move_in_progress_ = false;
+    }
+  }
   return true;
 }
 
@@ -996,32 +1024,21 @@ void GantryController::set_mode_callback(
   // Stop current motion before switching
   invalidate_velocity_write_cache();
   if (motors_enabled_ && !estop_active_) {
-    if (move_in_progress_ && current_mode_ == Mode::MISSION && mode_str != "MISSION") {
-      // A MISSION position move is still running in the drives. A velocity
-      // command would queue behind it in the 16-move buffer, and the next
-      // mode's commands would overflow it (MN_ERR_CMD_MV_FULL). NodeStop
-      // flushes the queue and ramps to zero at the move's deceleration
-      // (non-latching); the control loop then holds all commands until both
-      // axes are still. Re-selecting MISSION keeps the old queue-behind
-      // behaviour, which places a follow-on move correctly.
-      try {
-        node_a_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
-        node_b_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
-      } catch (...) {
-        error_count_++;
-      }
-      drive_stop_pending_ = true;
-      drive_stop_still_cycles_ = 0;
-      drive_stop_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-      RCLCPP_WARN(get_logger(),
-        "Mode change to %s during a MISSION move: stopping it (queue flushed); "
-        "commands resume once both axes are still", mode_str.c_str());
-    } else {
+    if (move_in_progress_ && current_mode_ == Mode::MISSION) {
+      // A MISSION position move is still running in the drives. Anything sent
+      // now would queue behind it in the 16-move buffer: the next mode's
+      // velocity commands overflow it (MN_ERR_CMD_MV_FULL), and a follow-on
+      // MoveTo makes MoveIsDone report the earlier move, so moves were
+      // declared done mid-path. Stop it and hold commands until still.
+      const std::string reason = "Mode change to " + mode_str;
+      begin_drive_stop(reason.c_str());
+    } else if (!drive_stop_pending_) {
       send_velocity_synced(0.0, 0.0);
     }
     restore_motor_limits();
   }
   move_in_progress_ = false;
+  deferred_move_ = false;
 
   // Any explicit mode change cancels an in-progress sensor homing so its state
   // flags do not linger (previously set_mode IDLE left homing_active_/status
@@ -1166,12 +1183,6 @@ void GantryController::move_to_callback(
     return;
   }
 
-  if (drive_stop_pending_) {
-    response->success = false;
-    response->message = "Drives still stopping from the previous move; retry shortly.";
-    return;
-  }
-
   if (!homed_) {
     response->success = false;
     response->message = "Not homed.";
@@ -1197,6 +1208,25 @@ void GantryController::move_to_callback(
   mission_target_x_ = tx;
   mission_target_y_ = ty;
 
+  if (move_in_progress_ || drive_stop_pending_) {
+    // Replace the running move: stop it, then start this one once the drives
+    // are still (see drive_stop_wait_done).
+    if (move_in_progress_ && !drive_stop_pending_) {
+      begin_drive_stop("New MoveTo");
+    }
+    deferred_move_ = true;
+    deferred_move_x_ = tx;
+    deferred_move_y_ = ty;
+    move_in_progress_ = true;  // report not-done until the new move finishes
+    response->success = true;
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+      "Moving to (%.3f, %.3f) m after the current move stops", tx, ty);
+    response->message = buf;
+    RCLCPP_INFO(get_logger(), "%s", buf);
+    return;
+  }
+
   constexpr double kAtTargetTolM = 0.008;
   if (std::hypot(cart_x_m_ - tx, cart_y_m_ - ty) <= kAtTargetTolM) {
     move_in_progress_ = false;
@@ -1208,6 +1238,17 @@ void GantryController::move_to_callback(
     return;
   }
 
+  start_mission_move(tx, ty);
+
+  response->success = true;
+  char buf[128];
+  snprintf(buf, sizeof(buf), "Moving to (%.3f, %.3f) m", tx, ty);
+  response->message = buf;
+  RCLCPP_INFO(get_logger(), "%s", buf);
+}
+
+void GantryController::start_mission_move(double tx, double ty)
+{
   // Cart (m) → motor counts relative to home, then absolute encoder targets
   int32_t target_a, target_b;
   inverse_position(tx, ty, target_a, target_b);
@@ -1236,12 +1277,6 @@ void GantryController::move_to_callback(
 
   send_position_synced(target_a, target_b);
   move_in_progress_ = true;
-
-  response->success = true;
-  char buf[128];
-  snprintf(buf, sizeof(buf), "Moving to (%.3f, %.3f) m", tx, ty);
-  response->message = buf;
-  RCLCPP_INFO(get_logger(), "%s", buf);
 }
 
 void GantryController::estop_callback(
@@ -2714,6 +2749,7 @@ void GantryController::disable_motors()
     if (node_b_) node_b_->EnableReq(false);
   } catch (...) {}
   motors_enabled_ = false;
+  deferred_move_ = false;
   invalidate_velocity_write_cache();
   RCLCPP_INFO(get_logger(), "Motors disabled.");
 }
@@ -2727,6 +2763,8 @@ void GantryController::emergency_stop()
   traj_abort_ = true;
   clear_traj_profile();
   move_in_progress_ = false;
+  deferred_move_ = false;
+  drive_stop_pending_ = false;
   homing_active_ = false;
   homing_phase_ = HomingPhase::Idle;
   homing_status_ = "estopped";

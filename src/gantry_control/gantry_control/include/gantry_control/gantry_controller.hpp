@@ -393,6 +393,13 @@ private:
   int drive_stop_still_cycles_ = 0;
   std::chrono::steady_clock::time_point drive_stop_deadline_{};
   bool drive_stop_wait_done();
+  // A MoveTo that arrives while a MISSION move is running (or stopping) is
+  // held here and started once the drives are still.
+  bool deferred_move_ = false;
+  double deferred_move_x_ = 0.0;
+  double deferred_move_y_ = 0.0;
+  void begin_drive_stop(const char * reason);
+  void start_mission_move(double tx, double ty);
 
   // Encoder state (updated in control loop)
   double motor_a_pos_rad_;      // Motor A position (radians)
