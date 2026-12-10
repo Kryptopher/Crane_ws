@@ -74,3 +74,38 @@ Findings:
 4. Raise the control rate to 200 Hz, with velocity read every cycle. This works at 230400.
 5. Optionally, 250 Hz at 921600 after a long soak test with the motors running. 921600 is outside Teknic's documented range.
 6. Keep the command rate well under about 330 Hz.
+
+## 3. Long-stroke runs (2026-12-10, ±250 mm, 300 mm/s, 1000 mm/s²)
+
+Setup:
+- `--profile long`: from (500, 500) mm, go +250, then -250, then back to the start.
+- Each run took about 5.1 s.
+- Overlapped I/O, queue 6. "dd100" = send-on-change with a 100 ms keepalive.
+
+| run | cycles | min free buffers | write errors | cycle work median / p99 | end offset |
+|---|---|---|---|---|---|
+| 230400, 100 Hz, seq (as today) | 514/514 | 14 | 0 | 7.20 / 7.70 ms | 0.09 mm |
+| 230400, 100 Hz, par | 514/514 | 14 | 0 | 4.69 / 5.34 ms | 0.03 mm |
+| 230400, 200 Hz, par | 1027/1027 | 13 | 0 | 4.58 / 5.04 ms (period 5 ms) | 0.05 mm |
+| 230400, 200 Hz, par, dd100 | 1027/1027 | 14 | 0 | 3.21 / 5.07 ms | 0.06 mm |
+| 230400, 250 Hz, par, dd100 | 1284/1284 | 14 | 0 | 3.17 / 5.01 ms (period 4 ms) | 0.28 mm |
+| 921600, 200 Hz, par | 1027/1027 | 13 | 0 | 2.41 / 2.72 ms | 0.05 mm |
+| 921600, 250 Hz, par | 1284/1284 | 11 | 0 | 2.41 / 2.78 ms | 0.00 mm |
+| 921600, 250 Hz, par, dd100 | 1284/1284 | 14 | 0 | 1.75 / 2.75 ms | 0.00 mm |
+| 921600, 250 Hz, par, dd100, 375 mm/s | 1173/1173 | 14 | 0 | 2.06 / 2.78 ms | 0.05 mm |
+
+Findings:
+- **Tracking is the same in every configuration.** The RMS difference between commanded and measured velocity was 2.0-2.6 mm/s at 300 mm/s.
+  - The lag fit is not reliable on these smooth trapezoids, so use the step tests (section 2) for lag.
+- **At 230400, 200-250 Hz has no headroom.** The p99 cycle work is about 5 ms, at or above the period.
+- **At 921600, 250 Hz uses under 3 ms of the 4 ms period.**
+- **Buffers dip to 11-13 free without send-on-change, and never go below 14 with it.**
+
+## 4. In the controller (motor-io-timing branch, mission planner on the PC)
+
+| step | settings | result |
+|---|---|---|
+| 1 | defaults | 8558 writes, 0 errors, buffers 14 |
+| 2 | parallel I/O, queue 6 | 0 errors. Read 2.6/4.2 ms vs 3.3/5.5 before; the E-stop read makes node B's job 3 transactions |
+| 3 | + 921600 | read 1.1-1.9 ms. **242 MV_FULL drops: JOG started while a MISSION move was still running** (the velocity commands queued behind the position move). Not related to the baud rate |
+| 4 | + 200 Hz, velocity every cycle | read about 1.8 ms. **Buffer full about 60 ms after the payload stabilizer finished**: TRAJ kept writing the same zero every cycle. Led to `velocity_write_on_change` |
