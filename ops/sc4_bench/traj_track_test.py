@@ -193,8 +193,15 @@ def run(args, t_ref, p_ref, v_ref):
         if min(lo) < WS_MIN_M or max(hi) > WS_MAX_M:
             raise RuntimeError(f'reference leaves the safe box from start ({x0:.3f}, {y0:.3f}) m: '
                                f'x {lo[0]:.3f}..{hi[0]:.3f}, y {lo[1]:.3f}..{hi[1]:.3f}')
-        others = [i.node_name for i in node.get_publishers_info_by_topic('/traj_cmd')
-                  if i.node_name not in ('traj_track_test', 'gantry_controller')]
+        # A just-created node (this one) can show as _NODE_NAME_UNKNOWN_ until
+        # discovery settles, so re-check for up to 3 s before refusing.
+        t_end = time.monotonic() + 3.0
+        while True:
+            others = [i.node_name for i in node.get_publishers_info_by_topic('/traj_cmd')
+                      if i.node_name not in ('traj_track_test', 'gantry_controller')]
+            if not others or time.monotonic() > t_end:
+                break
+            time.sleep(0.2)
         if others:
             raise RuntimeError(f'other /traj_cmd publishers: {others}')
         print(f'start ({x0*1000:.1f}, {y0*1000:.1f}) mm, controller {s0.loop_rate_hz:.0f} Hz; '
