@@ -184,9 +184,12 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
   // the drives retire at most about 330 per second, so stay well below that.
   declare_parameter("control_rate_hz", 100.0);
   control_rate_hz_ = get_parameter("control_rate_hz").as_double();
-  if (!(control_rate_hz_ >= 20.0 && control_rate_hz_ <= 300.0)) {
-    RCLCPP_WARN(get_logger(), "control_rate_hz %.1f out of range 20-300; using 100",
-      control_rate_hz_);
+  // 200 Hz is the tested ceiling: at 250 Hz a continuously changing velocity
+  // stream overflowed motor A's 16-move buffer (ops/sc4_bench/RESULTS.md, run C).
+  if (!(control_rate_hz_ >= 20.0 && control_rate_hz_ <= 200.0)) {
+    RCLCPP_ERROR(get_logger(),
+      "control_rate_hz %.1f out of range 20-200 (above 200 Hz the drives' "
+      "move buffers overflow); using 100", control_rate_hz_);
     control_rate_hz_ = 100.0;
   }
   // Skip velocity writes that repeat the last accepted command. Repeated
@@ -502,6 +505,29 @@ void GantryController::shutdown_for_exit()
 // ============================================================================
 // MAIN CONTROL LOOP (100Hz)
 // ============================================================================
+bool GantryController::drive_stop_wait_done()
+{
+  if (!drive_stop_pending_) return true;
+  const double still_mm_s = 1.0;
+  const bool still =
+    std::abs(cart_vx_from_position_ms_) * 1000.0 < still_mm_s &&
+    std::abs(cart_vy_from_position_ms_) * 1000.0 < still_mm_s;
+  drive_stop_still_cycles_ = still ? drive_stop_still_cycles_ + 1 : 0;
+  // About 30 ms of stillness, whatever the control rate.
+  const int needed = std::max(3, static_cast<int>(std::ceil(0.03 * control_rate_hz_)));
+  const bool timed_out = std::chrono::steady_clock::now() > drive_stop_deadline_;
+  if (drive_stop_still_cycles_ < needed && !timed_out) return false;
+  if (timed_out) {
+    RCLCPP_WARN(get_logger(),
+      "Drives not confirmed still 3 s after the MISSION stop; resuming commands");
+  } else {
+    RCLCPP_INFO(get_logger(), "MISSION stop complete; commands resumed");
+  }
+  drive_stop_pending_ = false;
+  invalidate_velocity_write_cache();
+  return true;
+}
+
 void GantryController::control_loop()
 {
   if (!hardware_initialized_) return;
@@ -526,7 +552,7 @@ void GantryController::control_loop()
     check_workspace_position();
   }
   // ── Execute mode (motor commands) ──
-  if (!estop_active_ && motors_enabled_) {
+  if (!estop_active_ && motors_enabled_ && drive_stop_wait_done()) {
     switch (current_mode_) {
       case Mode::IDLE:    execute_idle();    break;
       case Mode::HOMING:  execute_homing();  break;
@@ -970,7 +996,29 @@ void GantryController::set_mode_callback(
   // Stop current motion before switching
   invalidate_velocity_write_cache();
   if (motors_enabled_ && !estop_active_) {
-    send_velocity_synced(0.0, 0.0);
+    if (move_in_progress_ && current_mode_ == Mode::MISSION && mode_str != "MISSION") {
+      // A MISSION position move is still running in the drives. A velocity
+      // command would queue behind it in the 16-move buffer, and the next
+      // mode's commands would overflow it (MN_ERR_CMD_MV_FULL). NodeStop
+      // flushes the queue and ramps to zero at the move's deceleration
+      // (non-latching); the control loop then holds all commands until both
+      // axes are still. Re-selecting MISSION keeps the old queue-behind
+      // behaviour, which places a follow-on move correctly.
+      try {
+        node_a_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
+        node_b_->Motion.NodeStop(STOP_TYPE_RAMP_AT_DECEL);
+      } catch (...) {
+        error_count_++;
+      }
+      drive_stop_pending_ = true;
+      drive_stop_still_cycles_ = 0;
+      drive_stop_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      RCLCPP_WARN(get_logger(),
+        "Mode change to %s during a MISSION move: stopping it (queue flushed); "
+        "commands resume once both axes are still", mode_str.c_str());
+    } else {
+      send_velocity_synced(0.0, 0.0);
+    }
     restore_motor_limits();
   }
   move_in_progress_ = false;
@@ -1115,6 +1163,12 @@ void GantryController::move_to_callback(
   if (homing_active_) {
     response->success = false;
     response->message = "Homing in progress.";
+    return;
+  }
+
+  if (drive_stop_pending_) {
+    response->success = false;
+    response->message = "Drives still stopping from the previous move; retry shortly.";
     return;
   }
 

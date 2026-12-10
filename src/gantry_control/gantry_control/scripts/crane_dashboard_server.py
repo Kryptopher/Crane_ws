@@ -640,8 +640,10 @@ class CraneDashboardServer(Node):
             and abs(gantry_hz - payload_hz) <= tol
         )
         if pose_e_live and pose_e_hz > 0.0:
+            # The payload encoder may run faster than the pose stack (200 Hz
+            # with encoder_device_rate_hz:=200); only slower counts as unsynced.
             pose_rates_synced = (
-                pose_rates_synced and abs(pose_e_hz - ref_hz) <= tol
+                pose_rates_synced and pose_e_hz >= ref_hz - tol
             )
 
         camera_drift = None

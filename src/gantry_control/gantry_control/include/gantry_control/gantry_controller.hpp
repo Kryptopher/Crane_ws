@@ -384,6 +384,15 @@ private:
   std::string odom_child_frame_id_;
   bool estop_active_;
   bool move_in_progress_;
+  // Set when a mode change stops a running MISSION move with NodeStop (which
+  // flushes the drives' move queues). No motion command is sent until both
+  // axes have been still for drive_stop_still_needed_ cycles (or the
+  // deadline passes), so the next mode cannot queue behind the old move or
+  // start while the drives are still ramping down.
+  bool drive_stop_pending_ = false;
+  int drive_stop_still_cycles_ = 0;
+  std::chrono::steady_clock::time_point drive_stop_deadline_{};
+  bool drive_stop_wait_done();
 
   // Encoder state (updated in control loop)
   double motor_a_pos_rad_;      // Motor A position (radians)
