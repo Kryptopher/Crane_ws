@@ -401,6 +401,7 @@ private:
   double deferred_move_y_ = 0.0;
   void begin_drive_stop(const char * reason);
   void log_drive_status(char motor, const char * why);
+  double apply_velocity_deadband(double cps) const;
   void start_mission_move(double tx, double ty);
 
   // Encoder state (updated in control loop)

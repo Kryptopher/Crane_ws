@@ -206,8 +206,9 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
   // Streamed shapes ramp through such speeds at every start, end and zero
   // crossing, so moves piled up in the 16-move queue (2026-12-10: 17,000
   // commands dropped; reproduced on the bench, ops/sc4_bench RESULTS.md §7).
-  // Per-motor speeds below this are sent as zero. 25 counts/s is 0.8 mm/s of
-  // belt; 0 restores the previous behaviour.
+  // Per-motor speeds below half of this are sent as zero and those between
+  // half and the full value are raised to it, so the drive only sees zero or
+  // >= 25 counts/s (0.8 mm/s of belt). 0 restores the previous behaviour.
   declare_parameter("velocity_deadband_cps", 25.0);
   velocity_deadband_cps_ = std::clamp(
     get_parameter("velocity_deadband_cps").as_double(), 0.0, 200.0);
@@ -3117,8 +3118,8 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
 
     double vel_a_cps = vel_a_rpm * COUNTS_PER_REV / 60.0;
     double vel_b_cps = vel_b_rpm * COUNTS_PER_REV / 60.0;
-    if (std::abs(vel_a_cps) < velocity_deadband_cps_) vel_a_cps = 0.0;
-    if (std::abs(vel_b_cps) < velocity_deadband_cps_) vel_b_cps = 0.0;
+    vel_a_cps = apply_velocity_deadband(vel_a_cps);
+    vel_b_cps = apply_velocity_deadband(vel_b_cps);
     // This is the exact command the earlier cpmForkMoveVelEx(..., MG_MOVE_VEL_IMMEDIATE)
     // call sent: sFoundation's cpmForkMoveVelEx ignores its style argument and
     // sends a regular velocity move (MG_MOVE_VEL_STYLE) through
@@ -3195,6 +3196,19 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
   } catch (...) {
     error_count_++;
   }
+}
+
+double GantryController::apply_velocity_deadband(double cps) const
+{
+  // The drive only ever gets zero or at least the deadband speed. Below half
+  // of it the command is zero; between half and the full deadband it is
+  // raised to the deadband, so slow creeps (the stabilizer's return to its
+  // start at < 1 mm/s) still move instead of stalling short of the target.
+  const double db = velocity_deadband_cps_;
+  const double a = std::abs(cps);
+  if (db <= 0.0 || a >= db) return cps;
+  if (a < 0.5 * db) return 0.0;
+  return cps > 0.0 ? db : -db;
 }
 
 void GantryController::log_drive_status(char motor, const char * why)

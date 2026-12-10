@@ -1001,9 +1001,6 @@
       </div>
       <button type="button" class="primary" id="btnGoTo" onclick="goToPoint()">Go to point</button>
       <div id="moveStatus" class="move-status">Move status: —</div>
-      <label class="panel-note" style="display:flex;gap:6px;align-items:center">
-        <input type="checkbox" id="showPath" checked onchange="showLastPath = this.checked"> Show the last move's path on the map (dashed = planned, green = actual)
-      </label>
       <button type="button" id="btnStabilizePayload" onclick="apiAction('stabilize_payload')">Stabilize payload</button>
       <div style="margin-top:12px;padding:10px;background:#17171b;border:1px solid #26262c;border-radius:8px">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1145,6 +1142,9 @@
       <p class="panel-note" id="trajShaperNote">Shaping smooths the path so the payload doesn't swing. ω defaults to the measured value for the current rope length.</p>
       <label class="panel-note" style="display:flex;gap:6px;align-items:center">
         <input type="checkbox" id="trajLog" checked> Log payload + cart to CSV while it runs
+      </label>
+      <label class="panel-note" style="display:flex;gap:6px;align-items:center">
+        <input type="checkbox" id="showPath" checked onchange="showLastPath = this.checked"> Show the last shape's path on the map (dashed = planned, green = actual)
       </label>
       <div class="stat-grid" id="trajStats"></div>
       <p class="panel-note" id="trajNote">Starts from the cart's current position. Preview updates as you type.</p>
@@ -2400,11 +2400,18 @@ function applyStateFromPoll(s) {
 }
 
 function hitTestWaypoint(mx, my, radiusPx) {
+  if (!waypointsVisible()) return -1;
   for (let i = waypoints.length - 1; i >= 0; i--) {
     const p = toPix(waypoints[i].x, waypoints[i].y);
     if (Math.hypot(p.px - mx, p.py - my) < radiusPx) return i;
   }
   return -1;
+}
+
+// Mission waypoints belong to the Mission tab (and stay visible while a
+// mission is running); other tabs keep the map clear of them.
+function waypointsVisible() {
+  return userTask === 'mission' || mission_running;
 }
 
 function hitTestGotoTarget(mx, my, radiusPx) {
@@ -2494,7 +2501,7 @@ function draw() {
   ctx.lineWidth = 2;
   ctx.strokeRect(m, m, cw - 2 * m, ch - 2 * m);
 
-  if (waypoints.length > 1) {
+  if (waypointsVisible() && waypoints.length > 1) {
     ctx.beginPath();
     const s = toPix(waypoints[0].x, waypoints[0].y);
     ctx.moveTo(s.px, s.py);
@@ -2536,7 +2543,7 @@ function draw() {
     ctx.fillText(`${gotoTarget.x.toFixed(2)}, ${gotoTarget.y.toFixed(2)}`, t.px + 12, t.py + 8);
   }
 
-  for (let i = 0; i < waypoints.length; i++) {
+  for (let i = 0; waypointsVisible() && i < waypoints.length; i++) {
     const wp = waypoints[i];
     const { px, py } = toPix(wp.x, wp.y);
     const isHover = i === hoverIdx || i === dragIdx;
@@ -3569,7 +3576,8 @@ async function loadLastPath() {
 }
 
 function drawLastPath() {
-  if (!showLastPath || !lastPath) return;
+  // Shapes only: a go-to is a straight line, its numbers are in the status.
+  if (!showLastPath || !lastPath || lastPath.kind !== 'shape') return;
   const line = (pts, style, width, dash) => {
     if (!pts || pts.length < 2) return;
     ctx.beginPath();
