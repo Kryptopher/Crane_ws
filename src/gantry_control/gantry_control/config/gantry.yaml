@@ -12,6 +12,11 @@ gantry_controller:
     parallel_motor_io: false
     # Control loop rate. Drives retire at most ~330 velocity moves/s; keep <= 250.
     control_rate_hz: 100.0
+    # Skip velocity writes that repeat the last one (keepalive every
+    # velocity_write_keepalive_s). Needed at 200 Hz+: repeated zero commands after
+    # a stop fill the drives' 16-move buffers.
+    velocity_write_on_change: false
+    velocity_write_keepalive_s: 0.1
 
     # Homing: sensor_inputs = read SC4 0A/1B, seek back then left (no ClearView homing save)
     # teknic_homing = Motion.Homing.Initiate (requires ClearView HOME_TO_SWITCH setup)

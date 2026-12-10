@@ -125,6 +125,8 @@ def generate_launch_description():
         DeclareLaunchArgument('teknic_cmd_queue_limit', default_value='0'),
         DeclareLaunchArgument('parallel_motor_io', default_value='false'),
         DeclareLaunchArgument('control_rate_hz', default_value='100.0'),
+        DeclareLaunchArgument('velocity_write_on_change', default_value='false'),
+        DeclareLaunchArgument('velocity_write_keepalive_s', default_value='0.1'),
         DeclareLaunchArgument('cart_velocity_source', default_value='measured'),
         DeclareLaunchArgument('motor_velocity_read_every_n', default_value='2'),
         DeclareLaunchArgument('position_velocity_alpha', default_value='0.25'),
@@ -185,6 +187,14 @@ def generate_launch_description():
                     ),
                     'control_rate_hz': ParameterValue(
                         LaunchConfiguration('control_rate_hz'),
+                        value_type=float,
+                    ),
+                    'velocity_write_on_change': ParameterValue(
+                        LaunchConfiguration('velocity_write_on_change'),
+                        value_type=bool,
+                    ),
+                    'velocity_write_keepalive_s': ParameterValue(
+                        LaunchConfiguration('velocity_write_keepalive_s'),
                         value_type=float,
                     ),
                     'cart_velocity_source': LaunchConfiguration('cart_velocity_source'),

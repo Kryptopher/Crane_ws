@@ -189,6 +189,15 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
       control_rate_hz_);
     control_rate_hz_ = 100.0;
   }
+  // Skip velocity writes that repeat the last accepted command. Repeated
+  // identical commands right after a stop queue up in the drives' 16-move
+  // buffers at 200 Hz and above (measured: buffer full ~60 ms after the
+  // stabilizer finished at 200 Hz). A keepalive write is still sent.
+  declare_parameter("velocity_write_on_change", false);
+  declare_parameter("velocity_write_keepalive_s", 0.1);
+  velocity_write_on_change_ = get_parameter("velocity_write_on_change").as_bool();
+  velocity_write_keepalive_s_ = std::clamp(
+    get_parameter("velocity_write_keepalive_s").as_double(), 0.01, 1.0);
   if (parallel_motor_io_) {
     // Created here so the worker inherits this thread's scheduling (chrt -f 50).
     motor_io_runner_ = std::make_unique<PairRunner>();
@@ -416,9 +425,10 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
     std::bind(&GantryController::control_loop, this));
   RCLCPP_INFO(
     get_logger(),
-    "Control loop %.1f Hz; motor I/O %s; SC4 commands in flight %s; baud %d; "
-    "homing debounce %.1f ms, E-stop debounce %.1f ms",
+    "Control loop %.1f Hz; motor I/O %s; velocity writes %s; SC4 commands in flight %s; "
+    "baud %d; homing debounce %.1f ms, E-stop debounce %.1f ms",
     control_rate_hz_, parallel_motor_io_ ? "parallel (A || B)" : "sequential",
+    velocity_write_on_change_ ? "on change (+keepalive)" : "every cycle",
     teknic_cmd_queue_limit_ > 0 ? std::to_string(teknic_cmd_queue_limit_).c_str() : "default (3)",
     teknic_baud_rate_,
     1000.0 * homing_input_debounce_ticks_ / control_rate_hz_,
@@ -603,9 +613,10 @@ void GantryController::publish_state()
   cmd_status.layout.dim.resize(1);
   cmd_status.layout.dim[0].label =
     "bufs_free_a,bufs_free_b,min_bufs_free_a,min_bufs_free_b,velocity_writes,"
-    "mv_full_errors,other_write_errors,last_error_code,control_rate_hz,parallel_motor_io";
-  cmd_status.layout.dim[0].size = 10;
-  cmd_status.layout.dim[0].stride = 10;
+    "mv_full_errors,other_write_errors,last_error_code,control_rate_hz,parallel_motor_io,"
+    "velocity_writes_skipped";
+  cmd_status.layout.dim[0].size = 11;
+  cmd_status.layout.dim[0].stride = 11;
   cmd_status.data = {
     static_cast<double>(last_bufs_a_),
     static_cast<double>(last_bufs_b_),
@@ -617,6 +628,7 @@ void GantryController::publish_state()
     static_cast<double>(last_write_error_code_),
     control_rate_hz_,
     parallel_motor_io_ ? 1.0 : 0.0,
+    static_cast<double>(velocity_writes_skipped_),
   };
   motor_cmd_status_pub_->publish(cmd_status);
   min_bufs_a_ = 99;  // minimum since the last publish
@@ -956,6 +968,7 @@ void GantryController::set_mode_callback(
   std::string mode_str = request->mode;
 
   // Stop current motion before switching
+  invalidate_velocity_write_cache();
   if (motors_enabled_ && !estop_active_) {
     send_velocity_synced(0.0, 0.0);
     restore_motor_limits();
@@ -1819,6 +1832,7 @@ void GantryController::execute_homing_teknic()
         homing_status_ = "motor_a";
         RCLCPP_INFO(get_logger(), "Homing motor A (node 0)...");
         node_a_->Motion.Homing.SignalInvalid();
+        invalidate_velocity_write_cache();
         node_a_->Motion.Homing.Initiate();
         homing_a_active_seen_ = false;
         homing_phase_ = HomingPhase::WaitA;
@@ -1846,6 +1860,7 @@ void GantryController::execute_homing_teknic()
         homing_status_ = "motor_b";
         RCLCPP_INFO(get_logger(), "Homing motor B (node 1)...");
         node_b_->Motion.Homing.SignalInvalid();
+        invalidate_velocity_write_cache();
         node_b_->Motion.Homing.Initiate();
         homing_b_active_seen_ = false;
         homing_phase_ = HomingPhase::WaitB;
@@ -2627,6 +2642,7 @@ bool GantryController::enable_motors()
     node_b_->Motion.VelLimit = MAX_MOTOR_RPM;
 
     motors_enabled_ = true;
+    invalidate_velocity_write_cache();
     RCLCPP_INFO(get_logger(), "Motors enabled. AccLimit=%.0f RPM/s, VelLimit=%.0f RPM",
                 MAX_ACCEL_RPM_S, MAX_MOTOR_RPM);
     return true;
@@ -2644,6 +2660,7 @@ void GantryController::disable_motors()
     if (node_b_) node_b_->EnableReq(false);
   } catch (...) {}
   motors_enabled_ = false;
+  invalidate_velocity_write_cache();
   RCLCPP_INFO(get_logger(), "Motors disabled.");
 }
 
@@ -2671,6 +2688,7 @@ void GantryController::emergency_stop()
     if (node_b_) node_b_->Motion.NodeStop(STOP_TYPE_ABRUPT);
   } catch (...) {}
   current_mode_ = Mode::IDLE;
+  invalidate_velocity_write_cache();
   RCLCPP_WARN(get_logger(), "EMERGENCY STOP");
 }
 
@@ -2690,6 +2708,7 @@ void GantryController::clear_emergency_stop()
   }
   estop_active_ = false;
   motors_enabled_ = true;
+  invalidate_velocity_write_cache();
   RCLCPP_INFO(get_logger(), "E-stop cleared, motors re-enabled.");
 }
 
@@ -2993,6 +3012,19 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
     // number of move buffers left (16 per drive), which were discarded before.
     mgVelStyle style;
     style.styleCode = MG_MOVE_VEL_STYLE;
+    if (velocity_write_on_change_ && last_velocity_write_valid_) {
+      const auto now_tp = std::chrono::steady_clock::now();
+      const bool same =
+        std::abs(vel_a_cps - last_velocity_write_cps_a_) < 0.5 &&
+        std::abs(vel_b_cps - last_velocity_write_cps_b_) < 0.5;
+      const bool keepalive_due =
+        std::chrono::duration<double>(now_tp - last_velocity_write_time_).count() >=
+        velocity_write_keepalive_s_;
+      if (same && !keepalive_due) {
+        velocity_writes_skipped_++;
+        return;
+      }
+    }
     const multiaddr addr_a = node_a_->Info.Ex.Addr();
     const multiaddr addr_b = node_b_->Info.Ex.Addr();
     nodelong bufs_a = -1;
@@ -3009,6 +3041,14 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
     }
     record_velocity_write('A', err_a, bufs_a);
     record_velocity_write('B', err_b, bufs_b);
+    if (err_a == MN_OK && err_b == MN_OK) {
+      last_velocity_write_valid_ = true;
+      last_velocity_write_cps_a_ = vel_a_cps;
+      last_velocity_write_cps_b_ = vel_b_cps;
+      last_velocity_write_time_ = std::chrono::steady_clock::now();
+    } else {
+      last_velocity_write_valid_ = false;  // retry next cycle
+    }
 
   } catch (...) {
     error_count_++;
@@ -3095,6 +3135,7 @@ void GantryController::send_position_synced(int32_t pos_a_counts, int32_t pos_b_
 {
   if (!hardware_initialized_ || !motors_enabled_ || estop_active_) return;
 
+  invalidate_velocity_write_cache();
   try {
     // Clear previous move done flags
     node_a_->Motion.MoveWentDone();
@@ -3115,6 +3156,7 @@ void GantryController::send_position_synced(int32_t pos_a_counts, int32_t pos_b_
 void GantryController::send_velocity_immediate(size_t motor_idx, double vel_cps)
 {
   if (!hardware_initialized_ || !motors_enabled_ || estop_active_) return;
+  invalidate_velocity_write_cache();
   try {
     sFnd::INode * node = (motor_idx == 0) ? node_a_ : node_b_;
     mgVelStyle style;
