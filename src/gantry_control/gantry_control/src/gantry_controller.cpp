@@ -668,9 +668,10 @@ void GantryController::publish_state()
   cmd_status.layout.dim[0].label =
     "bufs_free_a,bufs_free_b,min_bufs_free_a,min_bufs_free_b,velocity_writes,"
     "mv_full_errors,other_write_errors,last_error_code,control_rate_hz,parallel_motor_io,"
-    "velocity_writes_skipped";
-  cmd_status.layout.dim[0].size = 11;
-  cmd_status.layout.dim[0].stride = 11;
+    "velocity_writes_skipped,move_in_progress,drive_stop_pending,deferred_move,"
+    "mission_target_x,mission_target_y";
+  cmd_status.layout.dim[0].size = 16;
+  cmd_status.layout.dim[0].stride = 16;
   cmd_status.data = {
     static_cast<double>(last_bufs_a_),
     static_cast<double>(last_bufs_b_),
@@ -683,6 +684,11 @@ void GantryController::publish_state()
     control_rate_hz_,
     parallel_motor_io_ ? 1.0 : 0.0,
     static_cast<double>(velocity_writes_skipped_),
+    move_in_progress_ ? 1.0 : 0.0,
+    drive_stop_pending_ ? 1.0 : 0.0,
+    deferred_move_ ? 1.0 : 0.0,
+    deferred_move_ ? deferred_move_x_ : mission_target_x_,
+    deferred_move_ ? deferred_move_y_ : mission_target_y_,
   };
   motor_cmd_status_pub_->publish(cmd_status);
   min_bufs_a_ = 99;  // minimum since the last publish
@@ -2108,11 +2114,12 @@ void GantryController::execute_csv()
     csv_index_++;
   }
 
-  if (csv_index_ >= csv_profile_.size()) {
-    // Profile complete — stop
+  // The last row marks the end of the profile. Previously playback held the
+  // last row's velocity forever and never left CSV mode.
+  if (csv_profile_.empty() || t >= csv_profile_.back().time_s) {
     send_velocity_synced(0.0, 0.0);
     current_mode_ = Mode::IDLE;
-    RCLCPP_INFO(get_logger(), "CSV profile complete.");
+    RCLCPP_INFO(get_logger(), "CSV profile complete (%.3f s) → IDLE", t);
     return;
   }
 
@@ -2120,7 +2127,7 @@ void GantryController::execute_csv()
   double vx_ms = csv_profile_[csv_index_].vx_mm_s / 1000.0;
   double vy_ms = csv_profile_[csv_index_].vy_mm_s / 1000.0;
 
-  RCLCPP_INFO(get_logger(), "CSV t=%.3f vy=%.1f", t, vy_ms * 1000);
+  RCLCPP_DEBUG(get_logger(), "CSV t=%.3f vx=%.1f vy=%.1f", t, vx_ms * 1000, vy_ms * 1000);
   send_cartesian_velocity(vx_ms, vy_ms);
 }
 

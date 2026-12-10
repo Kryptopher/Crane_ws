@@ -1,0 +1,8 @@
+{
+  "name": "NZIC robust · L090 · 2.7° swing, phase 120°",
+  "description": "Paper set 1 robust three-pulse run (phase-locked gate), 1000 mm X move at 375 mm/s. Same arguments as the paper run; only the log path differs.",
+  "setup": "Rope 0.9 m (launch with rope_length_m:=0.9). Cart at x = 20–40 mm, payload hanging still.",
+  "script": "~/crane_ws/log/pc_compare/L090/MSSPNZIC_ic2.7d_ph120_phaselock/run_robust.sh",
+  "summary_glob": "~/crane_ws/log/pc_compare/L090/MSSPNZIC_ic2.7d_ph120_phaselock/runs/*_robust_{tag}_summary.json",
+  "reference": {"label": "Paper (Jetson, 100 Hz)", "residual_10s_p2p_deg": [0.133, 0.265], "residual_10s_rms_demeaned_deg": [0.034, 0.081]}
+}

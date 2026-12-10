@@ -39,6 +39,7 @@ from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import Empty, Float64, Float64MultiArray, String
 from std_srvs.srv import Trigger
 
+import dashboard_tools
 from gantry_control.msg import GantryState
 from gantry_control.srv import MoveTo, SetMode
 from payload_perception_msgs.msg import PayloadState
@@ -185,6 +186,34 @@ class CraneDashboardServer(Node):
             String, '/experiment/save', 10)
         self._experiment_state = 'idle'
         self._experiment_run_active = False
+
+        # ── Health, setup, live swing, generated trajectories, run presets ──
+        self.swing = dashboard_tools.SwingBuffer(seconds=60.0)
+        self.runs = dashboard_tools.RunManager(
+            str(self.workspace_dir / 'ops' / 'dashboard_runs'))
+        self._health_lock = threading.Lock()
+        self._cmd_status: Dict[str, float] = {}
+        self._read_timing: Dict[str, float] = {}
+        self._enc_diag: Dict[str, float] = {}
+        self._ctrl_params: Dict[str, Any] = {}
+        self._enc_params: Dict[str, Any] = {}
+        self._alert_marks: Dict[str, float] = {}
+        self._prev_counters: Dict[str, float] = {}
+        self._gantry_error_count: float = 0.0
+        self._move_state: Dict[str, Any] = {'state': 'idle'}
+        self._traj_job: Dict[str, Any] = {'state': 'idle'}
+        self.create_subscription(
+            Float64MultiArray, '/gantry/motor_cmd_status', self._on_cmd_status, 10,
+            callback_group=self._cb)
+        self.create_subscription(
+            Float64MultiArray, '/gantry/read_timing', self._on_read_timing, 10,
+            callback_group=self._cb)
+        self.create_subscription(
+            Float64MultiArray, '/payload/encoder/diagnostics', self._on_enc_diag,
+            qos_profile_sensor_data, callback_group=self._cb)
+        self._encoder_get_params_cli = self.create_client(
+            GetParameters, '/encoder_serial_node/get_parameters')
+        self.create_timer(5.0, self._refresh_settings, callback_group=self._cb)
 
         # ── Camera↔encoder drift tracking ──
         # The encoder is the source of truth; the camera is expected to
@@ -380,6 +409,7 @@ class CraneDashboardServer(Node):
             self._gantry_last_rx = now
             self._gantry_rx_times.append(now)
             self._gantry_loop_rate_hz = float(msg.loop_rate_hz)
+            self._gantry_error_count = float(msg.error_count)
             just_homed = homed and not self._prev_homed
             self._prev_homed = homed
             self.gantry = {
@@ -419,6 +449,248 @@ class CraneDashboardServer(Node):
             if len(msg.data) >= 5:
                 self.pose_e['pitch_count'] = float(msg.data[3])
                 self.pose_e['roll_count'] = float(msg.data[4])
+        self.swing.add(now, float(msg.data[1]), float(msg.data[2]))
+
+    # ── Health / setup ──────────────────────────────────────────────────────
+    @staticmethod
+    def _labelled(msg: Float64MultiArray) -> Dict[str, float]:
+        if not msg.layout.dim:
+            return {}
+        names = msg.layout.dim[0].label.split(',')
+        return {n: float(v) for n, v in zip(names, msg.data)}
+
+    def _on_cmd_status(self, msg: Float64MultiArray) -> None:
+        data = self._labelled(msg)
+        with self._health_lock:
+            self._cmd_status = data
+            self._cmd_status['_rx'] = time.monotonic()
+
+    def _on_read_timing(self, msg: Float64MultiArray) -> None:
+        data = self._labelled(msg)
+        with self._health_lock:
+            self._read_timing = data
+
+    def _on_enc_diag(self, msg: Float64MultiArray) -> None:
+        data = self._labelled(msg)
+        with self._health_lock:
+            self._enc_diag = data
+
+    def _refresh_settings(self) -> None:
+        """Read the controller and encoder launch settings (non-blocking)."""
+        def fetch(client, names: List[str], store: str) -> None:
+            if not client.service_is_ready():
+                return
+            req = GetParameters.Request()
+            req.names = names
+            future = client.call_async(req)
+
+            def done(fut) -> None:
+                try:
+                    values = fut.result().values
+                except Exception:
+                    return
+                out: Dict[str, Any] = {}
+                for name, val in zip(names, values):
+                    if val.type == ParameterType.PARAMETER_BOOL:
+                        out[name] = bool(val.bool_value)
+                    elif val.type == ParameterType.PARAMETER_INTEGER:
+                        out[name] = int(val.integer_value)
+                    elif val.type == ParameterType.PARAMETER_DOUBLE:
+                        out[name] = float(val.double_value)
+                    elif val.type == ParameterType.PARAMETER_STRING:
+                        out[name] = str(val.string_value)
+                with self._health_lock:
+                    setattr(self, store, out)
+            future.add_done_callback(done)
+
+        fetch(self._gantry_get_params_cli, [
+            'control_rate_hz', 'teknic_baud_rate', 'parallel_motor_io',
+            'velocity_write_on_change', 'motor_velocity_read_every_n',
+            'teknic_cmd_queue_limit'], '_ctrl_params')
+        fetch(self._encoder_get_params_cli, [
+            'device_rate_hz', 'publish_on_sample', 'rope_length_m',
+            'rel_vel_ema_ref_dt_s'], '_enc_params')
+
+    def _mark_alert(self, key: str, counter: float, now: float) -> bool:
+        """True while a counter has increased within the last 15 s."""
+        prev = self._prev_counters.get(key)
+        self._prev_counters[key] = counter
+        if prev is not None and counter > prev:
+            self._alert_marks[key] = now
+        return now - self._alert_marks.get(key, -1e9) < 15.0
+
+    def _health_state(self, g: Dict[str, Any], pose_e_hz: float,
+                      pose_e_live: bool) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._health_lock:
+            cs = dict(self._cmd_status)
+            rt = dict(self._read_timing)
+            ed = dict(self._enc_diag)
+            ctrl = dict(self._ctrl_params)
+            enc = dict(self._enc_params)
+        setup = dashboard_tools.classify_setup(ctrl, enc)
+        rate = float(ctrl.get('control_rate_hz') or cs.get('control_rate_hz') or 0.0)
+        period_ms = 1000.0 / rate if rate > 0 else None
+        enc_period = ed.get('device_period_us')
+        enc_rate = (1e6 / enc_period) if enc_period and enc_period > 0 else None
+        expected_enc = float(enc.get('device_rate_hz') or 100.0) or 100.0
+        alerts: List[Dict[str, str]] = []
+        cs_live = bool(cs) and now - cs.get('_rx', 0.0) < 3.0
+        if cs_live:
+            if self._mark_alert('mv_full', cs.get('mv_full_errors', 0.0), now):
+                alerts.append({'level': 'bad', 'text':
+                               f'Drive move buffer overflowed — '
+                               f'{cs.get("mv_full_errors", 0):.0f} commands dropped since start'})
+            if self._mark_alert('other_write', cs.get('other_write_errors', 0.0), now):
+                alerts.append({'level': 'bad', 'text': 'Motor write errors'})
+            low = min(cs.get('min_bufs_free_a', 16), cs.get('min_bufs_free_b', 16))
+            if 0 <= low <= 4:
+                alerts.append({'level': 'warn', 'text':
+                               f'Drive buffer nearly full ({low:.0f} of 16 free)'})
+        if self._mark_alert('gantry_errors', self._gantry_error_count, now):
+            alerts.append({'level': 'warn', 'text':
+                           f'Controller error count rising ({self._gantry_error_count:.0f})'})
+        if not pose_e_live:
+            alerts.append({'level': 'bad', 'text': 'Payload encoder not publishing'})
+        elif pose_e_hz < 0.85 * expected_enc:
+            alerts.append({'level': 'warn', 'text':
+                           f'Payload encoder at {pose_e_hz:.0f} Hz '
+                           f'(expected {expected_enc:.0f})'})
+        if ed.get('dropped_queued_samples') and self._mark_alert(
+                'enc_drops', ed.get('dropped_queued_samples', 0.0), now):
+            alerts.append({'level': 'warn', 'text': 'Encoder samples being dropped'})
+        read_ms = rt.get('total_read_ms')
+        if period_ms and read_ms and read_ms > 0.8 * period_ms:
+            alerts.append({'level': 'warn', 'text':
+                           f'Motor reads take {read_ms:.1f} ms of a '
+                           f'{period_ms:.1f} ms control period'})
+        return {
+            'setup': setup,
+            'controller': {
+                'rate_hz': rate or None,
+                'baud': ctrl.get('teknic_baud_rate'),
+                'parallel_io': ctrl.get('parallel_motor_io'),
+                'write_on_change': ctrl.get('velocity_write_on_change'),
+                'read_ms': read_ms,
+                'write_ms': rt.get('write_ms'),
+                'bufs_free': [cs.get('bufs_free_a'), cs.get('bufs_free_b')] if cs_live else None,
+                'mv_full_errors': cs.get('mv_full_errors'),
+                'write_errors': cs.get('other_write_errors'),
+                'error_count': self._gantry_error_count,
+                'state_hz': rt.get('state_publish_hz'),
+            },
+            'encoder': {
+                'rate_hz': round(pose_e_hz, 1),
+                'device_rate_hz': round(enc_rate, 1) if enc_rate else None,
+                'requested_hz': enc.get('device_rate_hz'),
+                'sample_age_ms': ed.get('sample_age_ms'),
+                'dropped': ed.get('dropped_queued_samples'),
+                'parse_errors': ed.get('parse_errors'),
+                'rope_length_m': enc.get('rope_length_m'),
+            },
+            'alerts': alerts,
+        }
+
+    def _move_status(self, g: Dict[str, Any]) -> Dict[str, Any]:
+        with self._health_lock:
+            cs = dict(self._cmd_status)
+        if 'move_in_progress' not in cs:
+            return {'state': 'unknown'}
+        tx, ty = cs.get('mission_target_x'), cs.get('mission_target_y')
+        x, y = float(g.get('x', 0.0)), float(g.get('y', 0.0))
+        dist = math.hypot(tx - x, ty - y) if tx is not None and ty is not None else None
+        if cs.get('drive_stop_pending', 0.0) > 0.5:
+            state = 'queued' if cs.get('deferred_move', 0.0) > 0.5 else 'stopping'
+        elif cs.get('move_in_progress', 0.0) > 0.5 and g.get('mode') == 'MISSION':
+            state = 'moving'
+        else:
+            state = 'idle'
+        prev = self._move_state
+        out = {'state': state, 'target': [tx, ty] if tx is not None else None,
+               'distance_m': dist}
+        if prev.get('state') == 'moving' and state == 'idle' and dist is not None:
+            out['final_error_mm'] = 1000.0 * dist
+        elif state == 'idle' and 'final_error_mm' in prev:
+            out['final_error_mm'] = prev['final_error_mm']
+        self._move_state = out
+        return out
+
+    # ── Generated trajectories ──────────────────────────────────────────────
+    def _traj_generate(self, spec: Dict[str, Any]):
+        with self._gantry_lock:
+            x, y = float(self.gantry.get('x', 0.0)), float(self.gantry.get('y', 0.0))
+        return dashboard_tools.generate_trajectory(spec, (x, y), self.workspace_m)
+
+    def _traj_preview(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            traj = self._traj_generate(spec)
+        except (ValueError, SyntaxError) as exc:
+            return {'status': 'error', 'message': f'Trajectory: {exc}'}
+        return {'status': 'ok', 'preview': traj.preview(), 'stats': traj.stats,
+                'problems': traj.problems}
+
+    def _traj_run(self, spec: Dict[str, Any], log: bool) -> Dict[str, Any]:
+        with self._gantry_lock:
+            g = dict(self.gantry)
+        if g.get('estop'):
+            return {'status': 'error', 'message': 'Clear E-stop first'}
+        if not g.get('homed') or not g.get('enabled'):
+            return {'status': 'error', 'message': 'Home and enable the gantry first'}
+        if self._goto_running or self.mission_running or self.runs.running:
+            return {'status': 'error', 'message': 'Another motion or run is in progress'}
+        if self._traj_job.get('state') == 'running':
+            return {'status': 'error', 'message': 'A trajectory is already running'}
+        try:
+            traj = self._traj_generate(spec)
+        except (ValueError, SyntaxError) as exc:
+            return {'status': 'error', 'message': f'Trajectory: {exc}'}
+        if not traj.ok:
+            return {'status': 'error', 'message': '; '.join(traj.problems),
+                    'preview': traj.preview(), 'stats': traj.stats,
+                    'problems': traj.problems}
+        stamp = time.strftime('%Y%m%d_%H%M%S')
+        path = os.path.join(self.csv_dir, f'gen_{traj.stats["shape"]}_{stamp}.csv')
+        try:
+            traj.write_csv(path, 'generated by the crane dashboard: '
+                           + json.dumps(spec, sort_keys=True))
+        except OSError as exc:
+            return {'status': 'error', 'message': f'Cannot write CSV: {exc}'}
+        if log:
+            self._start_csv_log()
+        ok, msg = self._call_set_mode('CSV', csv_path=path)
+        if not ok:
+            if log:
+                self._stop_csv_log()
+            return {'status': 'error', 'message': f'CSV start failed: {msg}'}
+        duration = float(traj.stats['duration_s'])
+        self._traj_job = {'state': 'running', 'path': path, 'duration_s': duration,
+                          'started': time.time(), 'log': log}
+        threading.Thread(target=self._traj_watch, args=(duration, log), daemon=True).start()
+        return {'status': 'ok', 'message': f'Running {traj.stats["shape"]} '
+                f'({duration:.1f} s) from {os.path.basename(path)}',
+                'preview': traj.preview(), 'stats': traj.stats, 'problems': []}
+
+    def _traj_job_status(self) -> Dict[str, Any]:
+        job = dict(self._traj_job)
+        if job.get('started'):
+            job['elapsed_s'] = round((job.get('finished') or time.time()) - job['started'], 1)
+        return job
+
+    def _traj_watch(self, duration: float, log: bool) -> None:
+        """Wait for CSV playback to leave CSV mode, then close the log."""
+        time.sleep(0.5)
+        deadline = time.monotonic() + duration + 10.0
+        while time.monotonic() < deadline and not self.shutting_down:
+            with self._gantry_lock:
+                mode = str(self.gantry.get('mode', ''))
+            if mode != 'CSV':
+                break
+            time.sleep(0.1)
+        if log:
+            ok, msg = self._stop_csv_log()
+            self._traj_job['log_message'] = msg
+        self._traj_job['state'] = 'done'
+        self._traj_job['finished'] = time.time()
 
     def _reset_drift_stats(self) -> None:
         """Restart drift statistics — called on camera calibration and homing."""
@@ -717,6 +989,10 @@ class CraneDashboardServer(Node):
             'payload_hz': round(payload_hz, 1),
             'pose_rates_synced': pose_rates_synced,
             'experiment': self._experiment_state,
+            'health': self._health_state(g, pose_e_hz, pose_e_live),
+            'move': self._move_status(g),
+            'run': self.runs.status(tail=25),
+            'traj_job': self._traj_job_status(),
         }
 
     def _payload_fresh(self, max_age_s: float = 2.0) -> bool:
@@ -1110,6 +1386,26 @@ class CraneDashboardServer(Node):
             ok, msg = self._call_trigger(self._encoder_reset_cli)
             if ok:
                 msg = 'Encoder origin reset'
+        elif name == 'traj_preview':
+            return self._traj_preview(data.get('spec', {}) or {})
+        elif name == 'traj_run':
+            return self._traj_run(data.get('spec', {}) or {}, bool(data.get('log', True)))
+        elif name == 'traj_stop':
+            ok, msg = self._call_set_mode('IDLE')
+        elif name == 'run_presets':
+            return {'status': 'ok', 'presets': self.runs.presets(),
+                    'shapes': dashboard_tools.SHAPES}
+        elif name == 'run_start':
+            with self._gantry_lock:
+                g = dict(self.gantry)
+            if g.get('estop'):
+                return {'status': 'error', 'message': 'Clear E-stop first'}
+            if self._goto_running or self.mission_running or \
+                    self._traj_job.get('state') == 'running':
+                return {'status': 'error', 'message': 'Another motion is in progress'}
+            ok, msg = self.runs.start(str(data.get('preset', '')), str(data.get('tag', '')))
+        elif name == 'run_stop':
+            ok, msg = self.runs.stop()
         else:
             return {'status': 'error', 'message': f'Unknown action: {name}'}
         return {'status': 'ok' if ok else 'error', 'message': msg}
@@ -1139,6 +1435,8 @@ class CraneDashboardServer(Node):
         self.shutting_down = True
         self._mission_stop.set()
         self.mission_running = False
+        if self.runs.running:
+            self.runs.stop()
         set_mode_up = self._set_mode_cli.wait_for_service(timeout_sec=0.3)
         disable_up = self._disable_cli.wait_for_service(timeout_sec=0.3)
         if not set_mode_up and not disable_up:
@@ -1424,6 +1722,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._serve_file('crane_ops.html', 'text/html; charset=utf-8')
         elif path == '/state':
             self._json_response(dashboard_node.get_state())
+        elif path == '/swing':
+            query = self.path.split('?', 1)[1] if '?' in self.path else ''
+            params = dict(p.split('=', 1) for p in query.split('&') if '=' in p)
+            try:
+                since = float(params.get('since', '0'))
+                window = min(max(float(params.get('window', '10')), 1.0), 60.0)
+            except ValueError:
+                since, window = 0.0, 10.0
+            now = time.monotonic()
+            self._json_response({
+                'now': now,
+                'samples': dashboard_node.swing.since(max(since, now - 30.0)),
+                'stats': dashboard_node.swing.stats(now, window),
+            })
         elif path.startswith('/camera/jpeg'):
             self._serve_camera_jpeg()
         elif path.startswith('/camera/stream'):

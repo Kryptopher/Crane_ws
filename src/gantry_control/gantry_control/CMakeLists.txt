@@ -105,6 +105,7 @@ install(PROGRAMS
 )
 
 install(FILES
+  scripts/dashboard_tools.py
   scripts/nonzero_ic_shaper.py
   scripts/run_environment.py
   scripts/nonzero_ic_exciter.py
@@ -128,6 +129,11 @@ if(BUILD_TESTING)
     test/test_robust_2d_shaper.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts
     TIMEOUT 30
+  )
+  ament_add_pytest_test(dashboard_tools_test
+    test/test_dashboard_tools.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts
+    TIMEOUT 60
   )
   ament_add_pytest_test(nonzero_ic_shaper_test
     test/test_nonzero_ic_shaper.py

@@ -243,7 +243,7 @@
 
     .task-tabs {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 4px;
       margin-bottom: 10px;
     }
@@ -838,6 +838,69 @@
     }
     #hint span { display: flex; align-items: center; gap: 5px; }
     #hint b { color: var(--text); font-weight: 500; }
+    /* ── setup badge, alerts, health, shapes, runs ── */
+    .setup-badge {
+      margin: 0 16px 10px; padding: 6px 10px; border-radius: 4px;
+      border: 1px solid var(--border-bright); font-size: 10px; line-height: 1.4;
+      color: var(--text-dim); background: #0d1118;
+    }
+    .setup-badge b { font-family: var(--display); font-size: 12px; letter-spacing: .04em; }
+    .setup-badge.paper { border-color: #7aa2ff; } .setup-badge.paper b { color: #9ab8ff; }
+    .setup-badge.fast { border-color: var(--green); } .setup-badge.fast b { color: var(--green); }
+    .setup-badge.custom { border-color: var(--yellow); } .setup-badge.custom b { color: var(--yellow); }
+    #alertBar { display: flex; flex-direction: column; gap: 4px; padding: 0 20px; }
+    #alertBar:not(:empty) { padding: 8px 20px 0; }
+    .alert {
+      font-size: 11px; padding: 6px 10px; border-radius: 4px; border: 1px solid;
+      background: rgba(255,209,71,0.08); border-color: var(--yellow); color: var(--yellow);
+    }
+    .alert.bad { background: rgba(255,59,92,0.10); border-color: var(--red); color: var(--red); }
+    details.health { font-size: 10px; color: var(--text-dim); }
+    details.health summary {
+      cursor: pointer; letter-spacing: .08em; text-transform: uppercase; padding: 4px 0;
+    }
+    details.health summary .health-dot {
+      display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+      background: var(--text-dim); margin-left: 6px; vertical-align: middle;
+    }
+    .health-dot.ok { background: var(--green) !important; }
+    .health-dot.warn { background: var(--yellow) !important; }
+    .health-dot.bad { background: var(--red) !important; }
+    #healthGrid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 1px; margin-top: 6px;
+      background: var(--border); border: 1px solid var(--border); border-radius: 4px;
+    }
+    #healthGrid .enc-cell .value { font-size: 12px; }
+    .value.warn { color: var(--yellow) !important; }
+    .value.bad { color: var(--red) !important; }
+    .move-status {
+      font-size: 10px; color: var(--text-dim); padding: 6px 8px; border-radius: 4px;
+      background: #0d1118; border: 1px solid var(--border); min-height: 26px; line-height: 1.5;
+    }
+    .move-status b { color: var(--text-bright); font-weight: 500; }
+    .panel-note { font-size: 10px; color: var(--text-dim); line-height: 1.45; }
+    .panel-note.bad { color: var(--red); }
+    .panel-note.ok { color: var(--green); }
+    textarea, input[type=text].expr {
+      font-family: var(--mono); font-size: 11px; background: #0d1118; color: var(--text-bright);
+      border: 1px solid var(--border-bright); border-radius: 4px; padding: 6px 8px; width: 100%;
+    }
+    .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px; font-size: 10px; }
+    .stat-grid span:nth-child(odd) { color: var(--text-dim); }
+    .stat-grid span:nth-child(even) { color: var(--text-bright); text-align: right; }
+    pre.run-output {
+      font-family: var(--mono); font-size: 9px; line-height: 1.35; color: var(--text);
+      background: #07090d; border: 1px solid var(--border); border-radius: 4px;
+      padding: 6px 8px; max-height: 180px; overflow: auto; white-space: pre-wrap;
+    }
+    table.metrics { width: 100%; border-collapse: collapse; font-size: 10px; }
+    table.metrics td { padding: 3px 4px; border-bottom: 1px solid var(--border); }
+    table.metrics td.v { text-align: right; color: var(--text-bright); }
+    table.metrics td.ref { text-align: right; color: var(--text-dim); }
+    table.metrics td.v.good { color: var(--green); }
+    table.metrics td.v.worse { color: var(--yellow); }
+    #swingStats { display: flex; gap: 12px; font-size: 10px; color: var(--text-dim); }
+    #swingStats b { color: var(--text-bright); font-weight: 500; }
   </style>
 </head>
 <body>
@@ -853,6 +916,9 @@
     <div class="dot preview" id="statusDot"></div>
     <span id="statusLabel" class="preview">CONNECTING</span>
     <span id="poseLine">—</span>
+  </div>
+  <div id="setupBadge" class="setup-badge" title="Which controller and encoder settings are running">
+    <b>Setup: —</b><br><span id="setupDetail">reading controller settings…</span>
   </div>
 
   <div id="posePanel">
@@ -878,6 +944,18 @@
       <span class="chip" id="chipMode">—</span>
     </div>
 
+    <details class="health" id="healthDetails">
+      <summary>Crane health<span class="health-dot" id="healthDot"></span></summary>
+      <div id="healthGrid">
+        <div class="enc-cell"><div class="label">Control loop</div><div class="value" id="hRate">—</div></div>
+        <div class="enc-cell"><div class="label">Motor reads</div><div class="value" id="hRead">—</div></div>
+        <div class="enc-cell"><div class="label">Drive buffers free</div><div class="value" id="hBufs">—</div></div>
+        <div class="enc-cell"><div class="label">Dropped commands</div><div class="value" id="hDrops">—</div></div>
+        <div class="enc-cell"><div class="label">Payload encoder</div><div class="value" id="hEnc">—</div></div>
+        <div class="enc-cell"><div class="label">Write errors</div><div class="value" id="hErr">—</div></div>
+      </div>
+    </details>
+
     <div class="btn-row" style="margin-bottom:8px">
       <button class="primary" onclick="apiAction('enable')">Enable</button>
       <button id="btnHome" onclick="runHoming()">Home</button>
@@ -890,6 +968,8 @@
       <button type="button" class="task-tab" data-task="mission" onclick="setTask('mission')">Mission</button>
       <button type="button" class="task-tab" data-task="csv" onclick="setTask('csv')">CSV</button>
       <button type="button" class="task-tab" data-task="traj" onclick="setTask('traj')">TRAJ</button>
+      <button type="button" class="task-tab" data-task="shapes" onclick="setTask('shapes')">Shapes</button>
+      <button type="button" class="task-tab" data-task="runs" onclick="setTask('runs')">Runs</button>
     </div>
 
     <div id="panelJOG" class="task-panel">
@@ -920,6 +1000,7 @@
         <button type="button" class="danger" onclick="clearGotoTarget()">Delete target</button>
       </div>
       <button type="button" class="primary" id="btnGoTo" onclick="goToPoint()">Go to point</button>
+      <div id="moveStatus" class="move-status">Move status: —</div>
       <button type="button" id="btnStabilizePayload" onclick="apiAction('stabilize_payload')">Stabilize payload</button>
       <div style="margin-top:12px;padding:10px;background:#17171b;border:1px solid #26262c;border-radius:8px">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1023,6 +1104,65 @@
       <button id="btnArmTraj" type="button" class="primary" onclick="apiAction('traj_arm')">Arm TRAJ</button>
     </div>
 
+    <div id="panelSHAPES" class="task-panel">
+      <div class="param-group">
+        <label>Shape</label>
+        <select id="shapeSelect" onchange="onShapeChanged()"></select>
+      </div>
+      <p class="panel-note" id="shapeHelp"></p>
+      <div id="shapeParams" class="params-row" style="flex-wrap:wrap"></div>
+      <div id="shapeExpr" style="display:none;flex-direction:column;gap:6px">
+        <div class="param-group"><label>x(u) in mm</label>
+          <input id="exprX" class="expr" type="text" value="100*sin(u)" oninput="scheduleTrajPreview()"></div>
+        <div class="param-group"><label>y(u) in mm</label>
+          <input id="exprY" class="expr" type="text" value="60*sin(2*u)" oninput="scheduleTrajPreview()"></div>
+      </div>
+      <div class="params-row">
+        <div class="param-group"><label>Period (s / cycle)</label>
+          <input id="trajPeriod" type="number" step="0.5" value="6" min="0.2" oninput="scheduleTrajPreview()"></div>
+        <div class="param-group"><label>Cycles</label>
+          <input id="trajCycles" type="number" step="0.5" value="2" min="0.25" oninput="scheduleTrajPreview()"></div>
+      </div>
+      <div class="params-row">
+        <div class="param-group"><label>Ramp in/out (s)</label>
+          <input id="trajRamp" type="number" step="0.5" value="1.5" min="0" oninput="scheduleTrajPreview()"></div>
+        <div class="param-group"><label>Rotate (°)</label>
+          <input id="trajRot" type="number" step="15" value="0" oninput="scheduleTrajPreview()"></div>
+        <div class="param-group"><label>Direction</label>
+          <select id="trajDir" onchange="scheduleTrajPreview()">
+            <option value="ccw">CCW</option><option value="cw">CW</option></select></div>
+      </div>
+      <label class="panel-note" style="display:flex;gap:6px;align-items:center">
+        <input type="checkbox" id="trajLog" checked> Log payload + cart to CSV while it runs
+      </label>
+      <div class="stat-grid" id="trajStats"></div>
+      <p class="panel-note" id="trajNote">Starts from the cart's current position. Preview updates as you type.</p>
+      <div class="btn-row btn-row-2">
+        <button type="button" class="primary" id="btnTrajRun" onclick="runTrajectory()">Run shape</button>
+        <button type="button" class="danger" onclick="stopTrajectory()">Stop</button>
+      </div>
+    </div>
+
+    <div id="panelRUNS" class="task-panel">
+      <div class="param-group">
+        <label>Experiment</label>
+        <select id="runSelect" onchange="onRunPresetChanged()"></select>
+      </div>
+      <p class="panel-note" id="runDesc"></p>
+      <p class="panel-note" id="runSetup" style="color:var(--yellow)"></p>
+      <div class="param-group">
+        <label>Tag (names the log files)</label>
+        <input id="runTag" type="text" class="expr" value="rep01">
+      </div>
+      <div class="btn-row btn-row-2">
+        <button type="button" class="primary" id="btnRunStart" onclick="startRun()">Start run</button>
+        <button type="button" class="danger" onclick="stopRun()">Stop run</button>
+      </div>
+      <p class="panel-note" id="runStatus">No run yet.</p>
+      <table class="metrics" id="runMetrics"></table>
+      <pre class="run-output" id="runOutput"></pre>
+    </div>
+
     <div class="estop-panel">
       <label>Emergency stop</label>
       <button type="button" class="btn-estop" onclick="apiAction('estop')">Emergency stop</button>
@@ -1068,6 +1208,7 @@
 
   <div id="workArea">
     <div id="mainCol">
+      <div id="alertBar"></div>
       <div id="canvasWrap">
         <div id="canvasLabel">WORKSPACE<span id="canvasSub">Gantry cart X/Y — motor encoders only</span></div>
         <canvas id="c"></canvas>
@@ -1164,6 +1305,13 @@
               <div class="label">Velocity (gantry frame)</div>
               <div class="value dim" id="encVel">vx 0 · vy 0 · vz 0 mm/s</div>
             </div>
+          </div>
+          <div id="swingStats">
+            <span>last <select id="swingWindow" style="width:auto;padding:1px 4px;font-size:10px">
+              <option value="5">5 s</option><option value="10" selected>10 s</option>
+              <option value="20">20 s</option></select></span>
+            <span><span style="color:#00e87a">pitch</span> p2p <b id="swPitchP2p">—</b> rms <b id="swPitchRms">—</b></span>
+            <span><span style="color:#00d4ff">roll</span> p2p <b id="swRollP2p">—</b> rms <b id="swRollRms">—</b></span>
           </div>
           <div id="chartWrap">
             <canvas id="chartC"></canvas>
@@ -1405,7 +1553,8 @@ function updateMapToolbarHint() {
 
 function setTask(task) {
   userTask = task;
-  mapTool = (task === 'csv' || task === 'traj') ? 'none' : task;
+  mapTool = (task === 'csv' || task === 'traj' || task === 'shapes' || task === 'runs')
+    ? 'none' : task;
   document.querySelectorAll('.task-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.task === task);
   });
@@ -1416,6 +1565,8 @@ function setTask(task) {
     mission: 'panelMISSION',
     csv: 'panelCSV',
     traj: 'panelTRAJ',
+    shapes: 'panelSHAPES',
+    runs: 'panelRUNS',
   }[task];
   const panel = document.getElementById(panelId);
   if (panel) panel.classList.add('active');
@@ -2401,6 +2552,8 @@ function draw() {
     ctx.fillText(`${wp.x.toFixed(2)},${wp.y.toFixed(2)}`, px + 10, py + 4);
   }
 
+  if (typeof drawTrajOverlay === 'function') drawTrajOverlay();
+
   const lp = toPix(pose.x, pose.y);
   ctx.strokeStyle = 'rgba(0,232,122,0.3)';
   ctx.lineWidth = 1;
@@ -2433,6 +2586,7 @@ function degToChartY(deg, h) {
 }
 
 function drawChart() {
+  if (typeof drawSwingChart === 'function' && drawSwingChart()) return;
   const w = chartC.width, h = chartC.height;
   chartCtx.fillStyle = '#090c12';
   chartCtx.fillRect(0, 0, w, h);
@@ -3031,6 +3185,392 @@ setupSplitters();
 requestAnimationFrame(() => {
   fitChartCanvas(); fitVisionChartCanvas(); drawChart(); drawVisionChart();
 });
+</script>
+
+<script>
+/* ── Crane health, setup badge, move status, live swing, shapes, runs ── */
+let shapeMeta = {};
+let runPresets = [];
+let trajPreview = null;          // {points: [[x,y]...], ok: bool}
+let trajPreviewTimer = null;
+const swing = { t: [], pitch: [], roll: [], lastT: 0, serverNow: 0, stats: {} };
+const SWING_SPAN_S = 20;
+
+function fmt(v, d = 1) { return (v === null || v === undefined || !Number.isFinite(+v)) ? '—' : (+v).toFixed(d); }
+function setVal(id, text, cls) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.classList.remove('warn', 'bad');
+  if (cls) el.classList.add(cls);
+}
+
+let trajWasRunning = false;
+let lastPreviewPos = null;
+
+const _origSetTask = setTask;
+setTask = function (task) {
+  _origSetTask(task);
+  if (task === 'shapes') scheduleTrajPreview();
+};
+
+const _origApplyState = applyStateFromPoll;
+applyStateFromPoll = function (s) {
+  _origApplyState(s);
+  try {
+    updateHealth(s.health);
+    updateMoveStatus(s.move);
+    updateRunStatus(s.run);
+    updateTrajJob(s.traj_job);
+    // The preview starts at the cart, so redo it when the cart has moved.
+    if (userTask === 'shapes' && s.position && !trajWasRunning) {
+      const p = s.position;
+      if (!lastPreviewPos || Math.hypot(p.x - lastPreviewPos.x, p.y - lastPreviewPos.y) > 0.002) {
+        lastPreviewPos = { x: p.x, y: p.y };
+        scheduleTrajPreview();
+      }
+    }
+  } catch (e) { console.log('extras', e); }
+};
+
+function updateHealth(h) {
+  if (!h) return;
+  const badge = document.getElementById('setupBadge');
+  const setup = h.setup || {};
+  badge.className = 'setup-badge ' + (setup.kind || '');
+  badge.querySelector('b').textContent = setup.name ? `Setup: ${setup.name}` : 'Setup: —';
+  document.getElementById('setupDetail').textContent = setup.detail || '';
+
+  const c = h.controller || {}, e = h.encoder || {};
+  const period = c.rate_hz ? 1000 / c.rate_hz : null;
+  setVal('hRate', c.rate_hz ? `${fmt(c.rate_hz, 0)} Hz` : '—');
+  setVal('hRead', c.read_ms != null ? `${fmt(c.read_ms, 2)} ms` : '—',
+    period && c.read_ms > 0.8 * period ? 'warn' : null);
+  const bufs = c.bufs_free;
+  const minBuf = bufs ? Math.min(bufs[0], bufs[1]) : null;
+  setVal('hBufs', bufs ? `${fmt(bufs[0], 0)} / ${fmt(bufs[1], 0)}` : '—',
+    minBuf != null && minBuf <= 4 ? 'bad' : (minBuf != null && minBuf <= 10 ? 'warn' : null));
+  setVal('hDrops', c.mv_full_errors != null ? fmt(c.mv_full_errors, 0) : '—',
+    c.mv_full_errors > 0 ? 'warn' : null);
+  const encTxt = e.device_rate_hz ? `${fmt(e.rate_hz, 0)} Hz (Mega ${fmt(e.device_rate_hz, 0)})`
+    : `${fmt(e.rate_hz, 0)} Hz`;
+  setVal('hEnc', encTxt);
+  setVal('hErr', c.write_errors != null ? fmt(c.write_errors, 0) : '—', c.write_errors > 0 ? 'bad' : null);
+
+  const alerts = h.alerts || [];
+  const bar = document.getElementById('alertBar');
+  bar.innerHTML = '';
+  for (const a of alerts) {
+    const div = document.createElement('div');
+    div.className = 'alert' + (a.level === 'bad' ? ' bad' : '');
+    div.textContent = (a.level === 'bad' ? '● ' : '▲ ') + a.text;
+    bar.appendChild(div);
+  }
+  const dot = document.getElementById('healthDot');
+  dot.className = 'health-dot ' + (alerts.some(a => a.level === 'bad') ? 'bad'
+    : alerts.length ? 'warn' : (c.rate_hz ? 'ok' : ''));
+}
+
+function updateMoveStatus(m) {
+  const el = document.getElementById('moveStatus');
+  if (!el || !m) return;
+  const tgt = m.target && m.target[0] != null
+    ? `(${fmt(m.target[0], 3)}, ${fmt(m.target[1], 3)}) m` : '—';
+  if (m.state === 'moving') {
+    el.innerHTML = `Moving to <b>${tgt}</b> · <b>${fmt(1000 * m.distance_m, 0)} mm</b> to go`;
+  } else if (m.state === 'stopping') {
+    el.innerHTML = '<b>Stopping</b> the previous move…';
+  } else if (m.state === 'queued') {
+    el.innerHTML = `<b>Stopping</b>, then moving to <b>${tgt}</b>`;
+  } else if (m.final_error_mm != null) {
+    el.innerHTML = `Done at <b>${tgt}</b> · final error <b>${fmt(m.final_error_mm, 1)} mm</b>`;
+  } else {
+    el.textContent = 'Move status: idle';
+  }
+}
+
+/* ── live swing chart ── */
+async function pollSwing() {
+  try {
+    const win = document.getElementById('swingWindow')?.value || '10';
+    const r = await apiGet(`/swing?since=${swing.lastT}&window=${win}`);
+    swing.serverNow = r.now;
+    for (const [t, p, ro] of r.samples || []) {
+      if (t <= swing.lastT) continue;
+      swing.t.push(t); swing.pitch.push(p); swing.roll.push(ro);
+      swing.lastT = t;
+    }
+    while (swing.t.length && swing.t[0] < r.now - SWING_SPAN_S) {
+      swing.t.shift(); swing.pitch.shift(); swing.roll.shift();
+    }
+    swing.stats = r.stats || {};
+    const st = swing.stats;
+    document.getElementById('swPitchP2p').textContent = st.pitch_p2p_deg != null ? `${fmt(st.pitch_p2p_deg, 3)}°` : '—';
+    document.getElementById('swPitchRms').textContent = st.pitch_rms_deg != null ? `${fmt(st.pitch_rms_deg, 3)}°` : '—';
+    document.getElementById('swRollP2p').textContent = st.roll_p2p_deg != null ? `${fmt(st.roll_p2p_deg, 3)}°` : '—';
+    document.getElementById('swRollRms').textContent = st.roll_rms_deg != null ? `${fmt(st.roll_rms_deg, 3)}°` : '—';
+    drawChart();
+  } catch (e) { /* dashboard offline; poll() reports it */ }
+  setTimeout(pollSwing, 100);
+}
+
+function niceRange(maxAbs) {
+  const steps = [0.25, 0.5, 1, 2, 5, 10, 20, 30];
+  for (const s of steps) if (maxAbs <= s) return s;
+  return 45;
+}
+
+function drawSwingChart() {
+  if (swing.t.length < 2) return false;
+  const w = chartC.width, h = chartC.height;
+  const tEnd = swing.serverNow || swing.t[swing.t.length - 1];
+  const tStart = tEnd - SWING_SPAN_S;
+  let maxAbs = 0;
+  for (let i = 0; i < swing.t.length; i++) {
+    maxAbs = Math.max(maxAbs, Math.abs(swing.pitch[i]), Math.abs(swing.roll[i]));
+  }
+  const R = niceRange(maxAbs * 1.1);
+  const yOf = v => h / 2 - (v / R) * (h / 2 - 6);
+  const xOf = t => 4 + ((t - tStart) / SWING_SPAN_S) * (w - 40);
+  chartCtx.fillStyle = '#090c12';
+  chartCtx.fillRect(0, 0, w, h);
+  chartCtx.strokeStyle = '#151c2a';
+  chartCtx.lineWidth = 1;
+  for (let i = -2; i <= 2; i++) {
+    const y = yOf((i / 2) * R);
+    chartCtx.beginPath(); chartCtx.moveTo(0, y); chartCtx.lineTo(w - 36, y); chartCtx.stroke();
+  }
+  for (let s = 0; s <= SWING_SPAN_S; s += 5) {
+    const x = xOf(tStart + s);
+    chartCtx.beginPath(); chartCtx.moveTo(x, 0); chartCtx.lineTo(x, h); chartCtx.stroke();
+  }
+  chartCtx.fillStyle = '#5a6a85';
+  chartCtx.font = `9px ${getComputedStyle(document.body).fontFamily}`;
+  chartCtx.textAlign = 'left';
+  chartCtx.fillText(`+${R}°`, w - 34, yOf(R) + 8);
+  chartCtx.fillText('0°', w - 34, yOf(0) + 3);
+  chartCtx.fillText(`−${R}°`, w - 34, yOf(-R) - 2);
+  chartCtx.fillText(`${SWING_SPAN_S} s`, 6, h - 4);
+  for (const [data, color] of [[swing.pitch, '#00e87a'], [swing.roll, '#00d4ff']]) {
+    chartCtx.beginPath();
+    chartCtx.strokeStyle = color;
+    chartCtx.lineWidth = 1.5;
+    let started = false;
+    for (let i = 0; i < swing.t.length; i++) {
+      if (swing.t[i] < tStart) continue;
+      const x = xOf(swing.t[i]), y = yOf(data[i]);
+      if (!started) { chartCtx.moveTo(x, y); started = true; } else chartCtx.lineTo(x, y);
+    }
+    chartCtx.stroke();
+  }
+  return true;
+}
+
+/* ── generated shapes ── */
+async function loadPresets() {
+  try {
+    const r = await apiPost('/action/run_presets', {});
+    shapeMeta = r.shapes || {};
+    runPresets = r.presets || [];
+  } catch (e) { setTimeout(loadPresets, 2000); return; }
+  const sel = document.getElementById('shapeSelect');
+  sel.innerHTML = '';
+  for (const [key, meta] of Object.entries(shapeMeta)) {
+    const o = document.createElement('option');
+    o.value = key; o.textContent = meta.label;
+    sel.appendChild(o);
+  }
+  onShapeChanged();
+  const rs = document.getElementById('runSelect');
+  rs.innerHTML = '';
+  for (const p of runPresets) {
+    const o = document.createElement('option');
+    o.value = p.id;
+    o.textContent = p.available ? p.name : `${p.name} (script missing)`;
+    rs.appendChild(o);
+  }
+  if (!runPresets.length) {
+    rs.innerHTML = '<option value="">No presets in ops/dashboard_runs</option>';
+  }
+  onRunPresetChanged();
+}
+
+function onShapeChanged() {
+  const key = document.getElementById('shapeSelect').value;
+  const meta = shapeMeta[key] || { params: {} };
+  document.getElementById('shapeHelp').textContent = meta.help || '';
+  const box = document.getElementById('shapeParams');
+  box.innerHTML = '';
+  for (const [name, def] of Object.entries(meta.params || {})) {
+    const g = document.createElement('div');
+    g.className = 'param-group';
+    const label = name.replace(/_mm$/, ' (mm)').replace(/_deg$/, ' (°)').replace(/_/g, ' ');
+    g.innerHTML = `<label>${label}</label><input type="number" step="any" data-param="${name}" value="${def}">`;
+    g.querySelector('input').addEventListener('input', scheduleTrajPreview);
+    box.appendChild(g);
+  }
+  document.getElementById('shapeExpr').style.display = key === 'custom' ? 'flex' : 'none';
+  scheduleTrajPreview();
+}
+
+function trajSpec() {
+  const spec = {
+    shape: document.getElementById('shapeSelect').value,
+    period_s: parseFloat(document.getElementById('trajPeriod').value),
+    cycles: parseFloat(document.getElementById('trajCycles').value),
+    ramp_s: parseFloat(document.getElementById('trajRamp').value),
+    rotation_deg: parseFloat(document.getElementById('trajRot').value || '0'),
+    direction: document.getElementById('trajDir').value,
+  };
+  document.querySelectorAll('#shapeParams input[data-param]').forEach(inp => {
+    spec[inp.dataset.param] = parseFloat(inp.value);
+  });
+  if (spec.shape === 'custom') {
+    spec.x_expr = document.getElementById('exprX').value;
+    spec.y_expr = document.getElementById('exprY').value;
+  }
+  return spec;
+}
+
+function scheduleTrajPreview() {
+  clearTimeout(trajPreviewTimer);
+  trajPreviewTimer = setTimeout(previewTrajectory, 250);
+}
+
+function showTrajResult(r) {
+  const stats = document.getElementById('trajStats');
+  const note = document.getElementById('trajNote');
+  if (r.preview) trajPreview = { points: r.preview, ok: !(r.problems && r.problems.length) };
+  if (r.stats) {
+    const st = r.stats;
+    stats.innerHTML =
+      `<span>Duration</span><span>${fmt(st.duration_s, 1)} s</span>` +
+      `<span>Peak speed</span><span>${fmt(st.max_speed_mm_s, 0)} mm/s</span>` +
+      `<span>Peak accel</span><span>${fmt(st.max_accel_mm_s2, 0)} mm/s²</span>` +
+      `<span>X range</span><span>${fmt(st.x_range_m[0], 3)}–${fmt(st.x_range_m[1], 3)} m</span>` +
+      `<span>Y range</span><span>${fmt(st.y_range_m[0], 3)}–${fmt(st.y_range_m[1], 3)} m</span>`;
+  }
+  if (r.status === 'error' && !r.stats) {
+    note.className = 'panel-note bad'; note.textContent = r.message;
+    trajPreview = null;
+  } else if (r.problems && r.problems.length) {
+    note.className = 'panel-note bad'; note.textContent = 'Cannot run: ' + r.problems.join('; ');
+  } else {
+    note.className = 'panel-note ok';
+    note.textContent = r.message || 'Within limits. Starts from the cart\'s current position.';
+  }
+  document.getElementById('btnTrajRun').disabled = !(trajPreview && trajPreview.ok);
+}
+
+async function previewTrajectory() {
+  if (userTask !== 'shapes') return;
+  try {
+    showTrajResult(await apiPost('/action/traj_preview', { spec: trajSpec() }));
+  } catch (e) { /* offline */ }
+}
+
+async function runTrajectory() {
+  const spec = trajSpec();
+  const st = document.getElementById('trajStats').innerText.replace(/\n/g, ' ');
+  if (!confirm(`Run the ${spec.shape} trajectory from the cart's current position?\n\n${st}\n\nStand at the E-stop.`)) return;
+  try {
+    const r = await apiPost('/action/traj_run', { spec, log: document.getElementById('trajLog').checked });
+    showTrajResult(r);
+    if (r.status === 'error') showErr(r.message);
+  } catch (e) { showErr('Trajectory start failed'); }
+}
+
+async function stopTrajectory() {
+  try { await apiPost('/action/traj_stop', {}); } catch (e) { /* ignore */ }
+}
+
+function updateTrajJob(job) {
+  if (!job || userTask !== 'shapes') return;
+  const note = document.getElementById('trajNote');
+  if (job.state === 'running') {
+    note.className = 'panel-note ok';
+    note.textContent = `Running… ${fmt(job.elapsed_s, 1)} / ${fmt(job.duration_s, 1)} s`;
+    trajWasRunning = true;
+  } else if (trajWasRunning) {
+    trajWasRunning = false;
+    note.className = 'panel-note ok';
+    note.textContent = 'Finished.' + (job.log_message ? ' ' + job.log_message : '');
+  }
+}
+
+function drawTrajOverlay() {
+  if (!trajPreview || userTask !== 'shapes' || trajPreview.points.length < 2) return;
+  ctx.save();
+  ctx.beginPath();
+  trajPreview.points.forEach(([x, y], i) => {
+    const p = toPix(x, y);
+    if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
+  });
+  ctx.strokeStyle = trajPreview.ok ? 'rgba(255,209,71,0.85)' : 'rgba(255,59,92,0.85)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 4]);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* ── experiment runs ── */
+function onRunPresetChanged() {
+  const id = document.getElementById('runSelect').value;
+  const p = runPresets.find(x => x.id === id);
+  document.getElementById('runDesc').textContent = p ? p.description : '';
+  document.getElementById('runSetup').textContent = p && p.setup ? `Before starting: ${p.setup}` : '';
+  document.getElementById('btnRunStart').disabled = !(p && p.available);
+}
+
+async function startRun() {
+  const id = document.getElementById('runSelect').value;
+  const p = runPresets.find(x => x.id === id);
+  const tag = document.getElementById('runTag').value.trim();
+  if (!p) return;
+  if (!confirm(`Start "${p.name}" with tag "${tag}"?\n\n${p.setup || ''}\n\nThe crane will move. Stand at the E-stop.`)) return;
+  try {
+    const r = await apiPost('/action/run_start', { preset: id, tag });
+    if (r.status === 'error') showErr(r.message);
+  } catch (e) { showErr('Run start failed'); }
+}
+
+async function stopRun() {
+  try { await apiPost('/action/run_stop', {}); } catch (e) { /* ignore */ }
+}
+
+function updateRunStatus(run) {
+  if (!run) return;
+  const status = document.getElementById('runStatus');
+  const out = document.getElementById('runOutput');
+  if (run.state === 'idle') { status.textContent = 'No run yet.'; return; }
+  const label = { running: 'Running', stopping: 'Stopping', done: 'Finished', failed: 'Failed' }[run.state] || run.state;
+  status.className = 'panel-note' + (run.state === 'failed' ? ' bad' : run.state === 'done' ? ' ok' : '');
+  status.textContent = `${label}: ${run.name} · ${run.tag} · ${fmt(run.elapsed_s, 0)} s` +
+    (run.exit_code != null && run.exit_code !== 0 ? ` · exit code ${run.exit_code}` : '');
+  const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 4;
+  out.textContent = (run.output || []).join('\n');
+  if (atBottom) out.scrollTop = out.scrollHeight;
+  const table = document.getElementById('runMetrics');
+  const ref = run.reference || {};
+  if (run.summary && run.summary.metrics) {
+    let html = `<tr><td></td><td class="v">This run</td><td class="ref">${ref.label || ''}</td></tr>`;
+    for (const m of run.summary.metrics) {
+      const r = ref[m.key];
+      let cls = '';
+      if (Array.isArray(r)) cls = m.value <= r[1] ? 'good' : 'worse';
+      html += `<tr><td>${m.label}</td><td class="v ${cls}">${fmt(m.value, 3)} ${m.unit}</td>` +
+        `<td class="ref">${Array.isArray(r) ? `${r[0]}–${r[1]}` : ''}</td></tr>`;
+    }
+    table.innerHTML = html;
+  } else if (run.state !== 'running') {
+    table.innerHTML = run.state === 'done' ? '<tr><td>No summary file found for this tag.</td></tr>' : '';
+  } else {
+    table.innerHTML = '';
+  }
+}
+
+loadPresets();
+pollSwing();
 </script>
 </body>
 </html>
