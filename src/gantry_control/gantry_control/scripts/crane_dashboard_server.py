@@ -541,6 +541,10 @@ class CraneDashboardServer(Node):
                 alerts.append({'level': 'bad', 'text':
                                f'Drive move buffer overflowed — '
                                f'{cs.get("mv_full_errors", 0):.0f} commands dropped since start'})
+            if self._mark_alert('mv_recover', cs.get('mv_full_recoveries', 0.0), now):
+                alerts.append({'level': 'bad', 'text':
+                               'A drive queue got stuck full; the controller flushed it '
+                               'and stopped the cart (check the controller log)'})
             if self._mark_alert('other_write', cs.get('other_write_errors', 0.0), now):
                 alerts.append({'level': 'bad', 'text': 'Motor write errors'})
             low = min(cs.get('min_bufs_free_a', 16), cs.get('min_bufs_free_b', 16))

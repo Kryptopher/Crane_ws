@@ -521,7 +521,7 @@ void GantryController::begin_drive_stop(const char * reason)
   drive_stop_still_cycles_ = 0;
   drive_stop_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   RCLCPP_WARN(get_logger(),
-    "%s during a MISSION move: stopping it (queue flushed); "
+    "%s: stopping the drives (queue flushed); "
     "commands resume once both axes are still", reason);
 }
 
@@ -669,9 +669,9 @@ void GantryController::publish_state()
     "bufs_free_a,bufs_free_b,min_bufs_free_a,min_bufs_free_b,velocity_writes,"
     "mv_full_errors,other_write_errors,last_error_code,control_rate_hz,parallel_motor_io,"
     "velocity_writes_skipped,move_in_progress,drive_stop_pending,deferred_move,"
-    "mission_target_x,mission_target_y";
-  cmd_status.layout.dim[0].size = 16;
-  cmd_status.layout.dim[0].stride = 16;
+    "mission_target_x,mission_target_y,mv_full_recoveries";
+  cmd_status.layout.dim[0].size = 17;
+  cmd_status.layout.dim[0].stride = 17;
   cmd_status.data = {
     static_cast<double>(last_bufs_a_),
     static_cast<double>(last_bufs_b_),
@@ -689,6 +689,7 @@ void GantryController::publish_state()
     deferred_move_ ? 1.0 : 0.0,
     deferred_move_ ? deferred_move_x_ : mission_target_x_,
     deferred_move_ ? deferred_move_y_ : mission_target_y_,
+    static_cast<double>(mv_full_recoveries_),
   };
   motor_cmd_status_pub_->publish(cmd_status);
   min_bufs_a_ = 99;  // minimum since the last publish
@@ -1036,7 +1037,7 @@ void GantryController::set_mode_callback(
       // velocity commands overflow it (MN_ERR_CMD_MV_FULL), and a follow-on
       // MoveTo makes MoveIsDone report the earlier move, so moves were
       // declared done mid-path. Stop it and hold commands until still.
-      const std::string reason = "Mode change to " + mode_str;
+      const std::string reason = "Mode change to " + mode_str + " during a MISSION move";
       begin_drive_stop(reason.c_str());
     } else if (!drive_stop_pending_) {
       send_velocity_synced(0.0, 0.0);
@@ -1218,7 +1219,7 @@ void GantryController::move_to_callback(
     // Replace the running move: stop it, then start this one once the drives
     // are still (see drive_stop_wait_done).
     if (move_in_progress_ && !drive_stop_pending_) {
-      begin_drive_stop("New MoveTo");
+      begin_drive_stop("New MoveTo during a MISSION move");
     }
     deferred_move_ = true;
     deferred_move_x_ = tx;
@@ -3140,6 +3141,34 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
     }
     record_velocity_write('A', err_a, bufs_a);
     record_velocity_write('B', err_b, bufs_b);
+    // A drive that keeps refusing velocity moves has a queue that is not
+    // draining (seen on the crane 2026-12-10: motor A stayed full through
+    // CSV, IDLE and JOG until an E-stop flushed it). Flush both queues and
+    // resume once the axes are still, instead of dropping every command.
+    const int streak_limit =
+      std::max(5, static_cast<int>(std::ceil(0.05 * control_rate_hz_)));
+    if (!drive_stop_pending_ &&
+      std::max(mv_full_streak_a_, mv_full_streak_b_) >= streak_limit)
+    {
+      mv_full_recoveries_++;
+      mv_full_streak_a_ = 0;
+      mv_full_streak_b_ = 0;
+      begin_drive_stop("Drive move buffer stuck full");
+      try {
+        node_a_->Status.RT.Refresh();
+        node_b_->Status.RT.Refresh();
+        if (node_a_->Status.RT.Value().cpm.MotionBlocked ||
+          node_b_->Status.RT.Value().cpm.MotionBlocked)
+        {
+          node_a_->Motion.NodeStopClear();
+          node_b_->Motion.NodeStopClear();
+          RCLCPP_WARN(get_logger(), "Drive motion was blocked by a NodeStop; cleared it");
+        }
+      } catch (...) {
+        error_count_++;
+      }
+      return;
+    }
     if (err_a == MN_OK && err_b == MN_OK) {
       last_velocity_write_valid_ = true;
       last_velocity_write_cps_a_ = vel_a_cps;
@@ -3154,12 +3183,34 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
   }
 }
 
+void GantryController::log_drive_status(char motor, const char * why)
+{
+  try {
+    sFnd::INode * node = (motor == 'A') ? node_a_ : node_b_;
+    node->Status.RT.Refresh();
+    const auto & c = node->Status.RT.Value().cpm;
+    RCLCPP_WARN(get_logger(),
+      "Motor %c %s; drive status: NotReady=%d MoveBufAvail=%d AlertPresent=%d "
+      "MotionBlocked=%d MoveDone=%d Disabled=%d InMotion=%d ShutdownState=%d "
+      "TriggerArmed=%d", motor, why,
+      static_cast<int>(c.NotReady), static_cast<int>(c.MoveBufAvail),
+      static_cast<int>(c.AlertPresent), static_cast<int>(c.MotionBlocked),
+      static_cast<int>(c.MoveDone), static_cast<int>(c.Disabled),
+      static_cast<int>(c.InMotion), static_cast<int>(c.ShutdownState),
+      static_cast<int>(c.TriggerArmed));
+  } catch (...) {
+    error_count_++;
+  }
+}
+
 void GantryController::record_velocity_write(char motor, int err, long bufs)
 {
   velocity_writes_++;
   int & last = (motor == 'A') ? last_bufs_a_ : last_bufs_b_;
   int & low = (motor == 'A') ? min_bufs_a_ : min_bufs_b_;
+  int & streak = (motor == 'A') ? mv_full_streak_a_ : mv_full_streak_b_;
   if (err == MN_OK) {
+    streak = 0;
     last = static_cast<int>(bufs);
     low = std::min(low, last);
     if (last <= 4) {
@@ -3173,6 +3224,10 @@ void GantryController::record_velocity_write(char motor, int err, long bufs)
   last_write_error_code_ = static_cast<uint32_t>(err);
   if (static_cast<uint32_t>(err) == static_cast<uint32_t>(MN_ERR_CMD_MV_FULL)) {
     mv_full_errors_++;
+    if (streak == 0) {
+      log_drive_status(motor, "move buffer full");
+    }
+    streak++;
     last = 0;
     low = 0;
     RCLCPP_ERROR_THROTTLE(

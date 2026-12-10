@@ -399,6 +399,7 @@ private:
   double deferred_move_x_ = 0.0;
   double deferred_move_y_ = 0.0;
   void begin_drive_stop(const char * reason);
+  void log_drive_status(char motor, const char * why);
   void start_mission_move(double tx, double ty);
 
   // Encoder state (updated in control loop)
@@ -538,6 +539,9 @@ private:
   int min_bufs_b_ = 99;
   uint64_t velocity_writes_ = 0;
   uint64_t mv_full_errors_ = 0;
+  uint64_t mv_full_recoveries_ = 0;
+  int mv_full_streak_a_ = 0;
+  int mv_full_streak_b_ = 0;
   uint64_t other_write_errors_ = 0;
   uint32_t last_write_error_code_ = 0;
   double stack_pose_publish_hz_;
