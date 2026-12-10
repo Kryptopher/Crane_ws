@@ -127,3 +127,23 @@ Findings:
 - **200 Hz with overlapped I/O at 921600 halves the delay (19 → 10 ms) and the error (2.70 → 1.46 mm RMS).** The 100 Hz loop's irregular cycles (up to 16.7 ms) account for much of A's 19 ms, more than the bench's 11 ms estimate.
 - **250 Hz overflows motor A's 16-move buffer** when every cycle carries a new velocity: 202 commands dropped, causing drift. Motor B stayed at 14 free. **200 Hz is the practical limit** for streamed, continuously changing commands.
 - **Lead compensation works.** Streaming the reference 10 ms early removes the lag. The error drops to 0.51 mm RMS, about 5× better than today, and what's left is slow drift, because the stream sends velocity only. A position-correction term in the streamer would remove that drift.
+
+## 6. Drive (ClearView) settings (2026-12-10, `sc4_drive_settings.cpp`, read-only)
+
+Both drives: CPM-SCSK-2331S-RLSA, firmware 1.7.12. Full ClearView configs are backed up in `drive_config/` (load them in ClearView to restore).
+
+| setting | value (both drives) |
+|---|---|
+| Jerk limiting | RAS, time **off** (ClearView); register `CmdTuneReg = &H00050080` |
+| Delay the drive reports for it (`JrkLimitDelay`) | 2.66 ms. RAS is already off, so this is a fixed drive delay, not smoothing that can be turned down |
+| Acceleration / velocity limit | 100,000 RPM/s, 2800 RPM (the controller writes these at every enable) |
+| Stop deceleration | 136,718 counts/s², about 4.3 m/s² at the cart |
+| Following-error shutdown | 800 counts = 1 motor revolution, about 25 mm of belt |
+| Torque limit / max motor speed | 100 % / about 4100 RPM |
+| RMS max (ClearView) | 3 % |
+
+The two drives have different servo tuning gains (Kv, Kp, Ki, Kfv, Kfa) from separate auto-tuning; they were left as they are.
+
+Lag budget at 200 Hz (10 ms total, section 5): about 2.5 ms waiting for the next cycle, about 1–2 ms ROS stream and hub write, about 1–2 ms measurement offset (timestamp after the read), about 2.7 ms fixed drive delay. None of the drive settings can reduce it further. Lead compensation (run D) is the practical fix.
+
+Note: the RAS register is stored in drive flash (sFoundation `PT_CFG_T`), so a change from software would survive a power cycle.

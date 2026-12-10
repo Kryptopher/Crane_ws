@@ -89,7 +89,6 @@ int main(int argc, char ** argv)
     std::printf(" live (idle)\n");
     row("PosnTracking", [&] {return n.Motion.PosnTracking.Value();}, "counts");
     row("Temperature", [&] {return n.Status.Temperature.Value();}, "degC");
-    row("RMSlevel", [&] {return n.Status.RMSlevel.Value();}, "%");
 
     const std::string file = out + "/node" + std::to_string(i) + "_sn" + std::to_string(sn) +
                              "_" + stamp + ".mtr";
