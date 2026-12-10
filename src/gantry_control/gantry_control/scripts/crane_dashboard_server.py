@@ -31,7 +31,7 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParameters
@@ -114,8 +114,8 @@ class CraneDashboardServer(Node):
         self._gantry_loop_rate_hz: float = 0.0
         self._gantry_rx_times: deque = deque(maxlen=120)
         self._payload_rx_times: deque = deque(maxlen=120)
-        self._pose_e_rx_times: deque = deque(maxlen=120)
-        self._pose_e_rel_rx_times: deque = deque(maxlen=120)
+        self._pose_e_rx_times: deque = deque(maxlen=500)
+        self._pose_e_rel_rx_times: deque = deque(maxlen=500)
         self._rate_window_s: float = 2.0
         self._csv_log_lock = threading.Lock()
         self._csv_log_fp = None
@@ -129,16 +129,21 @@ class CraneDashboardServer(Node):
             self._write_csv_log_sample,
             callback_group=self._cb)
 
+        # The encoder topics run at up to 200 Hz. The sensor-data profile keeps
+        # only 5 messages (25 ms), and this Python executor also serves HTTP,
+        # so bursts were discarded here and the dashboard showed the encoder
+        # at 110-170 Hz while it was publishing 199 Hz. Keep about 0.5 s.
+        fast_sensor_qos = QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(
             GantryState, '/gantry/state', self._on_gantry_state, 10,
             callback_group=self._cb)
         self.create_subscription(
             Float64MultiArray, '/payload/pose_e', self._on_pose_e,
-            qos_profile_sensor_data,
+            fast_sensor_qos,
             callback_group=self._cb)
         self.create_subscription(
             Float64MultiArray, '/payload/pose_e_rel', self._on_pose_e_rel,
-            qos_profile_sensor_data,
+            fast_sensor_qos,
             callback_group=self._cb)
         self.create_subscription(
             Float64MultiArray, '/payload/imu_raw', self._on_imu_raw,
