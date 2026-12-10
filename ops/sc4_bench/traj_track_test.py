@@ -112,9 +112,48 @@ def build_reference(names, gap_s=1.5):
 
 
 # ── ROS runner ───────────────────────────────────────────────────────────────
-def run(args, t_ref, p_ref, v_ref):
+def recorder(conn, stop):
+    """Separate process: log the controller's PLAYBACK messages.
+
+    Kept out of the streaming process so receiving /traj_cmd traffic (our own
+    500 Hz STREAM echo included) cannot stall the stream."""
     import rclpy
-    from rclpy.executors import MultiThreadedExecutor
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from gantry_control.msg import TrajCmd
+
+    rclpy.init()
+    node = Node('traj_track_recorder')
+    qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                     durability=DurabilityPolicy.VOLATILE, depth=500)
+    rows = []
+    PB = TrajCmd.PLAYBACK
+
+    def on_traj(m):
+        if m.command == PB:
+            rows.append((m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec, m.time_s,
+                         m.x, m.y, m.vx_mm_s, m.vy_mm_s,
+                         m.motor_a_vel_rad_s, m.motor_b_vel_rad_s))
+
+    node.create_subscription(TrajCmd, '/traj_cmd', on_traj, qos)
+    ex = SingleThreadedExecutor()
+    ex.add_node(node)
+    conn.send('ready')
+    while not stop.is_set():
+        ex.spin_once(timeout_sec=0.05)
+        if conn.poll():
+            if conn.recv() == 'clear':
+                rows.clear()
+    conn.send(rows)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+def run(args, t_ref, p_ref, v_ref):
+    import multiprocessing as mp
+    import rclpy
+    from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from std_srvs.srv import Trigger
@@ -127,25 +166,21 @@ def run(args, t_ref, p_ref, v_ref):
                      durability=DurabilityPolicy.VOLATILE, depth=50)
     pub = node.create_publisher(TrajCmd, '/traj_cmd', qos)
     st = {'state': None}
-    rows = []
-    lock = threading.Lock()
+    ctx = mp.get_context('spawn')
+    stop = ctx.Event()
+    conn, child = ctx.Pipe()
+    rec = ctx.Process(target=recorder, args=(child, stop), daemon=True)
+    rec.start()
+    if not conn.poll(15.0) or conn.recv() != 'ready':
+        raise RuntimeError('recorder process did not start')
 
     def on_state(m):
         st['state'] = m
 
-    def on_traj(m):
-        if m.command != TrajCmd.PLAYBACK:
-            return
-        s = m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec
-        with lock:
-            rows.append((s, m.time_s, m.x, m.y, m.vx_mm_s, m.vy_mm_s,
-                         m.motor_a_vel_rad_s, m.motor_b_vel_rad_s))
-
     node.create_subscription(GantryState, '/gantry/state', on_state, 10)
-    node.create_subscription(TrajCmd, '/traj_cmd', on_traj, qos)
     mode_cli = node.create_client(SetMode, '/gantry/set_mode')
     enable_cli = node.create_client(Trigger, '/gantry/enable')
-    ex = MultiThreadedExecutor(num_threads=2)
+    ex = SingleThreadedExecutor()
     ex.add_node(node)
     threading.Thread(target=ex.spin, daemon=True).start()
 
@@ -215,8 +250,7 @@ def run(args, t_ref, p_ref, v_ref):
         while time.monotonic() < t_hold:
             stream(0, 0)
             time.sleep(0.01)
-        with lock:
-            rows.clear()
+        conn.send('clear')
 
         period = 1.0 / args.pub_rate
         lead = args.lead_ms / 1000.0
@@ -225,6 +259,8 @@ def run(args, t_ref, p_ref, v_ref):
         t0 = time.monotonic()
         k = 0
         abort = None
+        last_pub = time.monotonic()
+        max_gap = 0.0
         print(f'streaming {t_ref[-1]:.1f} s at {args.pub_rate:.0f} Hz '
               f'(lead {args.lead_ms:.1f} ms)', flush=True)
         while True:
@@ -234,7 +270,14 @@ def run(args, t_ref, p_ref, v_ref):
                 break
             i = min(i, n_ref - 1)
             stream(v_ref[i, 0], v_ref[i, 1])
+            tp = time.monotonic()
+            gap = tp - last_pub
+            last_pub = tp
+            max_gap = max(max_gap, gap) if k > 0 else 0.0
             k += 1
+            if gap > 0.050 and k > 1:
+                abort = f'stream stalled {gap*1000:.0f} ms'
+                break
             if k % max(1, int(args.pub_rate / 50)) == 0:
                 s = st['state']
                 j = min(int(el / DT), n_ref - 1)
@@ -257,12 +300,14 @@ def run(args, t_ref, p_ref, v_ref):
             stream(0, 0)
             time.sleep(0.01)
         set_mode('IDLE')
+        print(f'stream: {k} samples, largest publish gap {max_gap*1000:.1f} ms', flush=True)
         if abort:
             print(f'ABORTED: {abort}', flush=True)
             exit_code = 2
 
-        with lock:
-            data = np.array(rows)
+        stop.set()
+        data = np.array(conn.recv())
+        rec.join(5.0)
         out = Path(args.out_dir).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         f = out / f'track_{args.tag}.csv'
@@ -290,6 +335,7 @@ def run(args, t_ref, p_ref, v_ref):
         except Exception:
             pass
     finally:
+        stop.set()
         ex.shutdown()
         node.destroy_node()
         rclpy.shutdown()
@@ -332,6 +378,8 @@ def main():
     ap.add_argument('--tag', default='run')
     ap.add_argument('--out-dir', default='~/crane_port/sc4_bench/results/track')
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--zero-motion', action='store_true',
+                    help='arm TRAJ and stream zeros for the full duration (no motion)')
     ap.add_argument('--score', nargs='*', help='score existing CSVs and exit')
     args = ap.parse_args()
 
@@ -357,6 +405,9 @@ def main():
               f'|v| {np.abs(sv).max():5.0f} mm/s  |a| {np.abs(sa).max():5.0f} mm/s^2')
     if args.dry_run:
         return 0
+    if args.zero_motion:
+        p, v = np.zeros_like(p), np.zeros_like(v)
+        print('ZERO MOTION: streaming zeros only (pipeline check)')
     return run(args, t, p, v)
 
 
