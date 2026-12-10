@@ -147,3 +147,29 @@ The two drives have different servo tuning gains (Kv, Kp, Ki, Kfv, Kfa) from sep
 Lag budget at 200 Hz (10 ms total, section 5): about 2.5 ms waiting for the next cycle, about 1–2 ms ROS stream and hub write, about 1–2 ms measurement offset (timestamp after the read), about 2.7 ms fixed drive delay. None of the drive settings can reduce it further. Lead compensation (run D) is the practical fix.
 
 Note: the RAS register is stored in drive flash (sFoundation `PT_CFG_T`), so a change from software would survive a power cycle.
+
+## 7. Small velocity commands stall the drive queue (2026-12-10, `sc4_small_vel_probe.cpp`)
+
+Symptom on the crane: dashboard shapes (CSV mode, 200 Hz, write-on-change) filled a drive's
+16-move queue within 0.1 s of starting; once it was 17,000+ commands dropped, lasting through
+IDLE/JOG until an E-stop. Drive status at the time: no alert, not blocked, no armed trigger,
+MoveDone=0, InMotion=0.
+
+Bench (motors enabled, sub-mm motion, 230400 baud):
+- After a velocity move of 0.1–5 counts/s, the following zero-velocity move never reports done,
+  and later moves are then consumed at roughly one per encoder count of motion, so at slow speeds
+  they pile up (6 writes 5 ms apart: 14 → 8 buffers free). After a 20 counts/s move the stop
+  completes in about 28 ms and the queue behaves normally.
+- Shape-like profile (1 Hz sine, 100 counts/s peak, 0.5 s (1-cos) ramps, 200 Hz, write-on-change),
+  two runs back to back per motor:
+
+| Per-motor speeds below this sent as zero | Lowest free buffers | Dropped per run | Final stop done |
+|---|---|---|---|
+| none | 0 | 31–422 | never |
+| 2 counts/s | 0 | 15–84 | 71–225 ms |
+| 10 counts/s | 6 | 0 | 1.4 ms |
+| 25 counts/s | 14 | 0 | 1.8 ms |
+
+Fix: `gantry_controller` parameter `velocity_deadband_cps` (default 25 counts/s = 0.8 mm/s of
+belt; 0 disables). Backstop: a full buffer logs the drive status, and if it stays full for 50 ms
+both queues are flushed (NodeStop) — note this flush alone does not clear the stalled state.

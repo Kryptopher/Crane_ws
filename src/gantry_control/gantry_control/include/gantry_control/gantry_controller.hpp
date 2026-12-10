@@ -330,6 +330,7 @@ private:
   /** Skip a velocity write that repeats the last accepted one (keepalive below). */
   bool velocity_write_on_change_ = false;
   double velocity_write_keepalive_s_ = 0.1;
+  double velocity_deadband_cps_ = 25.0;
   bool last_velocity_write_valid_ = false;
   double last_velocity_write_cps_a_ = 0.0;
   double last_velocity_write_cps_b_ = 0.0;

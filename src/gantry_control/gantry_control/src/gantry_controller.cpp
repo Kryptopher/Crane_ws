@@ -201,6 +201,16 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
   velocity_write_on_change_ = get_parameter("velocity_write_on_change").as_bool();
   velocity_write_keepalive_s_ = std::clamp(
     get_parameter("velocity_write_keepalive_s").as_double(), 0.01, 1.0);
+  // ClearPath drives finish a velocity move below a few counts/s only after
+  // moving about one count, and a zero move after one may never report done.
+  // Streamed shapes ramp through such speeds at every start, end and zero
+  // crossing, so moves piled up in the 16-move queue (2026-12-10: 17,000
+  // commands dropped; reproduced on the bench, ops/sc4_bench RESULTS.md §7).
+  // Per-motor speeds below this are sent as zero. 25 counts/s is 0.8 mm/s of
+  // belt; 0 restores the previous behaviour.
+  declare_parameter("velocity_deadband_cps", 25.0);
+  velocity_deadband_cps_ = std::clamp(
+    get_parameter("velocity_deadband_cps").as_double(), 0.0, 200.0);
   if (parallel_motor_io_) {
     // Created here so the worker inherits this thread's scheduling (chrt -f 50).
     motor_io_runner_ = std::make_unique<PairRunner>();
@@ -428,10 +438,12 @@ GantryController::GantryController(const rclcpp::NodeOptions & options)
     std::bind(&GantryController::control_loop, this));
   RCLCPP_INFO(
     get_logger(),
-    "Control loop %.1f Hz; motor I/O %s; velocity writes %s; SC4 commands in flight %s; "
+    "Control loop %.1f Hz; motor I/O %s; velocity writes %s (deadband %.0f counts/s); "
+    "SC4 commands in flight %s; "
     "baud %d; homing debounce %.1f ms, E-stop debounce %.1f ms",
     control_rate_hz_, parallel_motor_io_ ? "parallel (A || B)" : "sequential",
     velocity_write_on_change_ ? "on change (+keepalive)" : "every cycle",
+    velocity_deadband_cps_,
     teknic_cmd_queue_limit_ > 0 ? std::to_string(teknic_cmd_queue_limit_).c_str() : "default (3)",
     teknic_baud_rate_,
     1000.0 * homing_input_debounce_ticks_ / control_rate_hz_,
@@ -3105,6 +3117,8 @@ void GantryController::send_velocity_synced(double vel_a_rpm, double vel_b_rpm)
 
     double vel_a_cps = vel_a_rpm * COUNTS_PER_REV / 60.0;
     double vel_b_cps = vel_b_rpm * COUNTS_PER_REV / 60.0;
+    if (std::abs(vel_a_cps) < velocity_deadband_cps_) vel_a_cps = 0.0;
+    if (std::abs(vel_b_cps) < velocity_deadband_cps_) vel_b_cps = 0.0;
     // This is the exact command the earlier cpmForkMoveVelEx(..., MG_MOVE_VEL_IMMEDIATE)
     // call sent: sFoundation's cpmForkMoveVelEx ignores its style argument and
     // sends a regular velocity move (MG_MOVE_VEL_STYLE) through

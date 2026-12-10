@@ -135,6 +135,7 @@ def generate_launch_description():
         DeclareLaunchArgument('control_rate_hz', default_value='100.0'),
         DeclareLaunchArgument('velocity_write_on_change', default_value='false'),
         DeclareLaunchArgument('velocity_write_keepalive_s', default_value='0.1'),
+        DeclareLaunchArgument('velocity_deadband_cps', default_value='25.0'),
         DeclareLaunchArgument('cart_velocity_source', default_value='measured'),
         DeclareLaunchArgument('motor_velocity_read_every_n', default_value='2'),
         DeclareLaunchArgument('position_velocity_alpha', default_value='0.25'),
@@ -200,6 +201,10 @@ def generate_launch_description():
                     'velocity_write_on_change': ParameterValue(
                         LaunchConfiguration('velocity_write_on_change'),
                         value_type=bool,
+                    ),
+                    'velocity_deadband_cps': ParameterValue(
+                        LaunchConfiguration('velocity_deadband_cps'),
+                        value_type=float,
                     ),
                     'velocity_write_keepalive_s': ParameterValue(
                         LaunchConfiguration('velocity_write_keepalive_s'),
