@@ -26,6 +26,10 @@
 //   --queue N         sFoundation commands in flight (default 6)
 //   --dedupe MS       only write a velocity when it changes by >0.5 count/s, or
 //                     at least every MS ms as a keepalive (0 = write every cycle)
+//   --profile short|long   short (default): sine + steps, +-16 mm at 100 mm/s.
+//                     long: +stroke, -stroke, back to start, trapezoidal legs
+//   --stroke MM       long profile half-stroke (default 250, max 300)
+//   --accel MM_S2     long profile acceleration (default 1000)
 //   --csv PATH        per-cycle log
 //   --home A,B        home offsets (counts) from the controller's last homing;
 //   --expect X,Y      with --home: refuse to start unless the cart is within 20 mm
@@ -35,6 +39,7 @@
 #include "pubCpmAPI.h"
 #include "pubIscAPI.h"
 
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -79,7 +84,38 @@ static double profile_vx(double t, double v)
   }
   return 0.0;
 }
-static constexpr double PROFILE_S = 5.0;
+
+// Long-stroke profile: from the start, +stroke, then to -stroke, then back to
+// the start (net zero), each leg trapezoidal (or triangular) at vmax and accel,
+// with a dwell between legs.
+struct Leg {double t0, d, v, a, T;};
+static std::vector<Leg> g_legs;
+static double g_profile_s = 5.0;
+static void build_long_profile(double stroke_m, double v, double a, double dwell)
+{
+  const double dists[3] = {stroke_m, -2.0 * stroke_m, stroke_m};
+  double t = 0.0;
+  for (double d : dists) {
+    const double D = std::abs(d);
+    double vp = v;
+    double T;
+    if (D < v * v / a) {vp = std::sqrt(D * a); T = 2.0 * vp / a;}  // triangle
+    else {T = D / v + v / a;}
+    g_legs.push_back({t, d, vp, a, T});
+    t += T + dwell;
+  }
+  g_profile_s = t;
+}
+static double long_profile_vx(double t)
+{
+  for (const auto & L : g_legs) {
+    if (t < L.t0 || t >= L.t0 + L.T) {continue;}
+    const double u = t - L.t0;
+    const double vel = std::min({L.v, L.a * u, L.a * (L.T - u)});
+    return (L.d >= 0.0 ? 1.0 : -1.0) * vel;
+  }
+  return 0.0;
+}
 
 struct Motor
 {
@@ -98,7 +134,8 @@ struct Motor
 
 int main(int argc, char ** argv)
 {
-  double rate = 100, vmax_mm = 100, limit_mm = 40;
+  double rate = 100, vmax_mm = 100, limit_mm = -1, stroke_mm = 250, accel_mm = 1000;
+  std::string profile = "short";
   int style = 0, vel_every = 1, baud = 230400, queue = 6;
   double dedupe_ms = 0;
   std::string mode = "seq", csv_path;
@@ -111,8 +148,11 @@ int main(int argc, char ** argv)
     else if (k == "--style") {style = std::stoi(v);}
     else if (k == "--mode") {mode = v;}
     else if (k == "--vel-every") {vel_every = std::max(1, std::stoi(v));}
-    else if (k == "--vmax") {vmax_mm = std::min(150.0, std::stod(v));}
-    else if (k == "--limit") {limit_mm = std::min(60.0, std::stod(v));}
+    else if (k == "--vmax") {vmax_mm = std::stod(v);}
+    else if (k == "--limit") {limit_mm = std::stod(v);}
+    else if (k == "--profile") {profile = v;}
+    else if (k == "--stroke") {stroke_mm = std::stod(v);}
+    else if (k == "--accel") {accel_mm = std::stod(v);}
     else if (k == "--baud") {baud = std::stoi(v);}
     else if (k == "--queue") {queue = std::stoi(v);}
     else if (k == "--csv") {csv_path = v;}
@@ -122,6 +162,18 @@ int main(int argc, char ** argv)
     else {std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 2;}
   }
   if (mode != "seq" && mode != "par") {std::fprintf(stderr, "--mode seq|par\n"); return 2;}
+  if (profile == "short") {
+    vmax_mm = std::min(150.0, vmax_mm);
+    limit_mm = limit_mm < 0 ? 40.0 : std::min(60.0, limit_mm);
+  } else if (profile == "long") {
+    vmax_mm = std::min(400.0, vmax_mm);
+    stroke_mm = std::clamp(stroke_mm, 10.0, 300.0);
+    accel_mm = std::clamp(accel_mm, 100.0, 5000.0);
+    limit_mm = limit_mm < 0 ? stroke_mm + 30.0 : std::min(stroke_mm + 60.0, limit_mm);
+    build_long_profile(stroke_mm / 1000.0, vmax_mm / 1000.0, accel_mm / 1000.0, 0.3);
+  } else {std::fprintf(stderr, "--profile short|long\n"); return 2;}
+  // The long profile moves far enough that the absolute workspace check is required.
+  bool need_home = profile == "long";
   if (rate < 10 || rate > 1000) {std::fprintf(stderr, "--rate 10..1000\n"); return 2;}
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
@@ -207,6 +259,10 @@ int main(int argc, char ** argv)
       x = -(la + lb) / 2 * 1000.0;
       y = (lb - la) / 2 * 1000.0;
     };
+  if (need_home && !(have_home && have_expect)) {
+    std::fprintf(stderr, "--profile long needs --home and --expect\n");
+    halt_and_disable("no position check"); mgr->PortsClose(); return 1;
+  }
   if (have_home) {
     double x0, y0;
     abs_mm(start_a, start_b, x0, y0);
@@ -219,6 +275,10 @@ int main(int argc, char ** argv)
       std::fprintf(stderr, "safety box would reach outside the workspace; not moving\n");
       halt_and_disable("workspace check failed"); mgr->PortsClose(); return 1;
     }
+  }
+  if (profile == "long") {
+    std::printf("long profile: stroke +-%.0f mm, vmax %.0f mm/s, accel %.0f mm/s^2, %.2f s\n",
+      stroke_mm, vmax_mm, accel_mm, g_profile_s);
   }
   std::printf("rate %.0f Hz, style %d, mode %s, vel every %d, vmax %.0f mm/s, limit %.0f mm, "
     "baud %d, queue %d, dedupe %.0f ms\n", rate, style, mode.c_str(), vel_every, vmax_mm, limit_mm, baud, queue, dedupe_ms);
@@ -277,9 +337,9 @@ int main(int argc, char ** argv)
 
   while (true) {
     const double t = now_s() - t_start;
-    if (t > PROFILE_S) {break;}
+    if (t > (profile == "long" ? g_profile_s : 5.0)) {break;}
     if (g_stop) {abort_reason = "signal"; break;}
-    const double vx = profile_vx(t, vmax);
+    const double vx = profile == "long" ? long_profile_vx(t) : profile_vx(t, vmax);
     double ra = 0, rb = 0;   // motor rad/s from CoreXY inverse (vy = 0)
     ra = (-vx) / R_EFF;
     rb = (-vx) / R_EFF;
