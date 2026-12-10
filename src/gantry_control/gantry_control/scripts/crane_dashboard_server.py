@@ -207,6 +207,8 @@ class CraneDashboardServer(Node):
         self._gantry_error_count: float = 0.0
         self._move_state: Dict[str, Any] = {'state': 'idle'}
         self._traj_job: Dict[str, Any] = {'state': 'idle'}
+        # Planned-vs-actual cart path of the last go-to or shape (map overlay).
+        self.path_rec = dashboard_tools.PathRecorder()
         self.create_subscription(
             Float64MultiArray, '/gantry/motor_cmd_status', self._on_cmd_status, 10,
             callback_group=self._cb)
@@ -430,6 +432,8 @@ class CraneDashboardServer(Node):
                 'estop': bool(msg.estop),
                 'move_done': bool(msg.move_done),
             }
+        if self.path_rec.active:
+            self.path_rec.add(now, float(msg.x), float(msg.y))
         # Re-zero the vision session origin on the homed false->true edge so the
         # camera reports (0, 0) at the home position. Covers manual, sensor, and
         # MISSION auto-home paths. Published outside the lock.
@@ -666,8 +670,10 @@ class CraneDashboardServer(Node):
             return {'status': 'error', 'message': f'Cannot write CSV: {exc}'}
         if log:
             self._start_csv_log()
+        self.path_rec.start('shape', list(zip(traj.x_m, traj.y_m)), time.monotonic())
         ok, msg = self._call_set_mode('CSV', csv_path=path)
         if not ok:
+            self.path_rec.finish('shape did not start')
             if log:
                 self._stop_csv_log()
             return {'status': 'error', 'message': f'CSV start failed: {msg}'}
@@ -695,6 +701,7 @@ class CraneDashboardServer(Node):
             if mode != 'CSV':
                 break
             time.sleep(0.1)
+        self.path_rec.finish()
         if log:
             ok, msg = self._stop_csv_log()
             self._traj_job['log_message'] = msg
@@ -1002,6 +1009,9 @@ class CraneDashboardServer(Node):
             'move': self._move_status(g),
             'run': self.runs.status(tail=25),
             'traj_job': self._traj_job_status(),
+            'path_id': self.path_rec.result_id(),
+            'shaper_default_omega': round(dashboard_tools.default_shaper_omega(
+                float(self._enc_params.get('rope_length_m') or 0.9)), 4),
         }
 
     def _payload_fresh(self, max_age_s: float = 2.0) -> bool:
@@ -1403,7 +1413,8 @@ class CraneDashboardServer(Node):
             ok, msg = self._call_set_mode('IDLE')
         elif name == 'run_presets':
             return {'status': 'ok', 'presets': self.runs.presets(),
-                    'shapes': dashboard_tools.SHAPES}
+                    'shapes': dashboard_tools.SHAPES,
+                    'shapers': dashboard_tools.SHAPERS}
         elif name == 'run_start':
             with self._gantry_lock:
                 g = dict(self.gantry)
@@ -1633,12 +1644,20 @@ class CraneDashboardServer(Node):
                     self.get_logger().error(f'Go-to prepare failed: {msg}')
                     self._set_goto_status('error', msg)
                     return
+                with self._gantry_lock:
+                    x0 = float(self.gantry.get('x', 0.0))
+                    y0 = float(self.gantry.get('y', 0.0))
+                self.path_rec.start('goto', [(x0, y0), (x, y)], time.monotonic())
                 ok, msg = self._call_move_to(x, y)
                 if not ok:
+                    self.path_rec.finish('move not started')
                     self.get_logger().error(f'Go-to move failed: {msg}')
                     self._set_goto_status('error', msg)
                     return
                 ok_move, wait_msg = self._wait_move_done(x, y)
+                # Let the last state samples at rest arrive before scoring.
+                time.sleep(0.2)
+                self.path_rec.finish('' if ok_move else (wait_msg or 'move did not finish'))
                 if ok_move:
                     done_msg = f'At ({x:.3f}, {y:.3f}) m'
                     self.get_logger().info(f'Go-to complete {done_msg}')
@@ -1745,6 +1764,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 'samples': dashboard_node.swing.since(max(since, now - 30.0)),
                 'stats': dashboard_node.swing.stats(now, window),
             })
+        elif path == '/path':
+            self._json_response(dashboard_node.path_rec.result() or {})
         elif path.startswith('/camera/jpeg'):
             self._serve_camera_jpeg()
         elif path.startswith('/camera/stream'):

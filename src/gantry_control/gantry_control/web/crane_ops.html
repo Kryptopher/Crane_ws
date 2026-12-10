@@ -1001,6 +1001,9 @@
       </div>
       <button type="button" class="primary" id="btnGoTo" onclick="goToPoint()">Go to point</button>
       <div id="moveStatus" class="move-status">Move status: —</div>
+      <label class="panel-note" style="display:flex;gap:6px;align-items:center">
+        <input type="checkbox" id="showPath" checked onchange="showLastPath = this.checked"> Show the last move's path on the map (dashed = planned, green = actual)
+      </label>
       <button type="button" id="btnStabilizePayload" onclick="apiAction('stabilize_payload')">Stabilize payload</button>
       <div style="margin-top:12px;padding:10px;background:#17171b;border:1px solid #26262c;border-radius:8px">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1132,6 +1135,14 @@
           <select id="trajDir" onchange="scheduleTrajPreview()">
             <option value="ccw">CCW</option><option value="cw">CW</option></select></div>
       </div>
+      <div class="params-row">
+        <div class="param-group"><label>Input shaping</label>
+          <select id="trajShaper" onchange="scheduleTrajPreview()">
+            <option value="none">None</option></select></div>
+        <div class="param-group"><label>Swing ω (rad/s)</label>
+          <input id="trajOmega" type="number" step="0.01" min="0.5" max="30" oninput="scheduleTrajPreview()"></div>
+      </div>
+      <p class="panel-note" id="trajShaperNote">Shaping smooths the path so the payload doesn't swing. ω defaults to the measured value for the current rope length.</p>
       <label class="panel-note" style="display:flex;gap:6px;align-items:center">
         <input type="checkbox" id="trajLog" checked> Log payload + cart to CSV while it runs
       </label>
@@ -2552,6 +2563,7 @@ function draw() {
     ctx.fillText(`${wp.x.toFixed(2)},${wp.y.toFixed(2)}`, px + 10, py + 4);
   }
 
+  if (typeof drawLastPath === 'function') drawLastPath();
   if (typeof drawTrajOverlay === 'function') drawTrajOverlay();
 
   const lp = toPix(pose.x, pose.y);
@@ -3206,6 +3218,9 @@ function setVal(id, text, cls) {
 }
 
 let trajWasRunning = false;
+let lastPathId = null;
+let lastPath = null;               // {planned, actual, max_offpath_mm, ...}
+let showLastPath = true;
 let lastPreviewPos = null;
 
 const _origSetTask = setTask;
@@ -3222,6 +3237,15 @@ applyStateFromPoll = function (s) {
     updateMoveStatus(s.move);
     updateRunStatus(s.run);
     updateTrajJob(s.traj_job);
+    const om = document.getElementById('trajOmega');
+    if (om && !om.value && s.shaper_default_omega) {
+      om.value = s.shaper_default_omega;
+      if (userTask === 'shapes') scheduleTrajPreview();
+    }
+    if (s.path_id != null && s.path_id !== lastPathId) {
+      lastPathId = s.path_id;
+      loadLastPath();
+    }
     // The preview starts at the cart, so redo it when the cart has moved.
     if (userTask === 'shapes' && s.position && !trajWasRunning) {
       const p = s.position;
@@ -3283,7 +3307,9 @@ function updateMoveStatus(m) {
   } else if (m.state === 'queued') {
     el.innerHTML = `<b>Stopping</b>, then moving to <b>${tgt}</b>`;
   } else if (m.final_error_mm != null) {
-    el.innerHTML = `Done at <b>${tgt}</b> · final error <b>${fmt(m.final_error_mm, 1)} mm</b>`;
+    el.innerHTML = `Done at <b>${tgt}</b> · final error <b>${fmt(m.final_error_mm, 1)} mm</b>` +
+      (lastPath && lastPath.kind === 'goto' && lastPath.max_offpath_mm != null
+        ? ` · off the straight line by up to <b>${fmt(lastPath.max_offpath_mm, 1)} mm</b>` : '');
   } else {
     el.textContent = 'Move status: idle';
   }
@@ -3372,6 +3398,15 @@ async function loadPresets() {
     const r = await apiPost('/action/run_presets', {});
     shapeMeta = r.shapes || {};
     runPresets = r.presets || [];
+    const shSel = document.getElementById('trajShaper');
+    if (r.shapers) {
+      shSel.innerHTML = '';
+      for (const [key, label] of Object.entries(r.shapers)) {
+        const o = document.createElement('option');
+        o.value = key; o.textContent = label;
+        shSel.appendChild(o);
+      }
+    }
   } catch (e) { setTimeout(loadPresets, 2000); return; }
   const sel = document.getElementById('shapeSelect');
   sel.innerHTML = '';
@@ -3421,6 +3456,8 @@ function trajSpec() {
     ramp_s: parseFloat(document.getElementById('trajRamp').value),
     rotation_deg: parseFloat(document.getElementById('trajRot').value || '0'),
     direction: document.getElementById('trajDir').value,
+    shaper: document.getElementById('trajShaper').value,
+    shaper_omega_rad_s: parseFloat(document.getElementById('trajOmega').value),
   };
   document.querySelectorAll('#shapeParams input[data-param]').forEach(inp => {
     spec[inp.dataset.param] = parseFloat(inp.value);
@@ -3444,7 +3481,8 @@ function showTrajResult(r) {
   if (r.stats) {
     const st = r.stats;
     stats.innerHTML =
-      `<span>Duration</span><span>${fmt(st.duration_s, 1)} s</span>` +
+      `<span>Duration</span><span>${fmt(st.duration_s, 1)} s` +
+        (st.shaper && st.shaper !== 'none' ? ` (+${fmt(st.shaper_added_s, 2)} s shaping)` : '') + `</span>` +
       `<span>Peak speed</span><span>${fmt(st.max_speed_mm_s, 0)} mm/s</span>` +
       `<span>Peak motor belt</span><span>${fmt(st.max_belt_mm_s, 0)} mm/s</span>` +
       `<span>Peak accel</span><span>${fmt(st.max_accel_mm_s2, 0)} mm/s²</span>` +
@@ -3511,6 +3549,48 @@ function drawTrajOverlay() {
   ctx.lineWidth = 2;
   ctx.setLineDash([5, 4]);
   ctx.stroke();
+  ctx.restore();
+}
+
+async function loadLastPath() {
+  try {
+    const r = await apiGet('/path');
+    lastPath = r && r.actual ? r : null;
+  } catch (e) { return; }
+  if (lastPath && lastPath.kind === 'shape') {
+    const note = document.getElementById('trajNote');
+    if (note && lastPath.max_offpath_mm != null) {
+      note.className = 'panel-note ok';
+      note.textContent = `Finished. Cart stayed within ${fmt(lastPath.max_offpath_mm, 1)} mm of the ` +
+        `planned path (RMS ${fmt(lastPath.rms_offpath_mm, 2)} mm); ended ` +
+        `${fmt(lastPath.final_error_mm, 1)} mm from its planned end.`;
+    }
+  }
+}
+
+function drawLastPath() {
+  if (!showLastPath || !lastPath) return;
+  const line = (pts, style, width, dash) => {
+    if (!pts || pts.length < 2) return;
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => {
+      const p = toPix(x, y);
+      if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
+    });
+    ctx.strokeStyle = style; ctx.lineWidth = width; ctx.setLineDash(dash); ctx.stroke();
+  };
+  ctx.save();
+  line(lastPath.planned, 'rgba(160,170,190,0.75)', 1.5, [4, 4]);   // planned
+  line(lastPath.actual, 'rgba(0,229,160,0.95)', 2, []);           // where the cart went
+  if (lastPath.max_offpath_at) {
+    const p = toPix(lastPath.max_offpath_at[0], lastPath.max_offpath_at[1]);
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(p.px, p.py, 4, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255,209,71,0.95)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = 'rgba(255,209,71,0.95)';
+    ctx.font = '11px JetBrains Mono, monospace';
+    ctx.fillText(`${fmt(lastPath.max_offpath_mm, 1)} mm off`, p.px + 7, p.py - 6);
+  }
   ctx.restore();
 }
 

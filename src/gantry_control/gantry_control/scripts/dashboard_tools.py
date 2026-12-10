@@ -249,6 +249,69 @@ class GeneratedTrajectory:
                 fp.write(f'{t:.4f},{vx:.4f},{vy:.4f}\n')
 
 
+# Input shapers for the generated shapes. Convolving the commanded motion with
+# these impulse trains cancels the pendulum's response at its natural
+# frequency (ZV), with tolerance to frequency error (ZVD, EI). Times are in
+# damped half-periods; the shaped motion lasts that much longer.
+SHAPERS = {
+    'none': 'No shaping',
+    'zv': 'ZV (shortest, sensitive to frequency error)',
+    'zvd': 'ZVD (robust, adds one period)',
+    'ei': 'EI 5% (most robust, adds one period)',
+}
+# Measured swing frequency of the 0.9 m rope (L090 system identification,
+# ops/nzic_ic_campaign.py OMEGA_NOM); other lengths scale as 1/sqrt(L).
+L090_OMEGA_RAD_S = 3.2895
+
+
+def default_shaper_omega(rope_length_m: float) -> float:
+    rope = rope_length_m if rope_length_m and rope_length_m > 0.05 else 0.9
+    return L090_OMEGA_RAD_S * math.sqrt(0.9 / rope)
+
+
+def shaper_impulses(name: str, omega_rad_s: float,
+                    zeta: float = 0.0) -> List[Tuple[float, float]]:
+    """(time_s, amplitude) pairs; amplitudes sum to 1."""
+    if name in ('', 'none', None):
+        return [(0.0, 1.0)]
+    if not (0.5 <= omega_rad_s <= 30.0):
+        raise ValueError('shaper frequency must be 0.5–30 rad/s')
+    if not (0.0 <= zeta < 0.5):
+        raise ValueError('shaper damping ratio must be 0–0.5')
+    wd = omega_rad_s * math.sqrt(1.0 - zeta * zeta)
+    half = math.pi / wd
+    k = math.exp(-zeta * math.pi / math.sqrt(1.0 - zeta * zeta))
+    if name == 'zv':
+        amps = [1.0, k]
+    elif name == 'zvd':
+        amps = [1.0, 2.0 * k, k * k]
+    elif name == 'ei':
+        v = 0.05   # undamped EI with 5% vibration tolerance
+        amps = [(1 + v) / 4, (1 - v) / 2, (1 + v) / 4]
+    else:
+        raise ValueError(f'unknown shaper {name!r}')
+    total = sum(amps)
+    return [(i * half, a / total) for i, a in enumerate(amps)]
+
+
+def apply_shaper(values: List[float], dt: float,
+                 impulses: List[Tuple[float, float]]) -> List[float]:
+    """Convolve a position sequence with an impulse train (holds the ends)."""
+    if len(impulses) == 1:
+        return list(values)
+    shifts = [(int(round(t / dt)), a) for t, a in impulses]
+    n_out = len(values) + shifts[-1][0]
+    last = len(values) - 1
+    out = []
+    for n in range(n_out):
+        acc = 0.0
+        for k, a in shifts:
+            m = n - k
+            acc += a * values[0 if m < 0 else (last if m > last else m)]
+        out.append(acc)
+    return out
+
+
 def generate_trajectory(spec: Dict[str, Any], start_m: Tuple[float, float],
                         workspace_m: float, dt: float = SAMPLE_DT_S) -> GeneratedTrajectory:
     """Build a velocity profile that traces the shape starting at the cart.
@@ -294,7 +357,21 @@ def generate_trajectory(spec: Dict[str, Any], start_m: Tuple[float, float],
         xs.append(start_m[0] + 1e-3 * (cr * dx - sr * dy))
         ys.append(start_m[1] + 1e-3 * (sr * dx + cr * dy))
 
-    times = [i * dt for i in range(len(phases))]
+    shaper = str(spec.get('shaper', 'none') or 'none')
+    shaper_omega = None
+    added_s = 0.0
+    if shaper != 'none':
+        try:
+            shaper_omega = float(spec.get('shaper_omega_rad_s'))
+            zeta = float(spec.get('shaper_zeta', 0.0) or 0.0)
+        except (TypeError, ValueError):
+            raise ValueError('shaper frequency and damping must be numbers')
+        imp = shaper_impulses(shaper, shaper_omega, zeta)
+        xs = apply_shaper(xs, dt, imp)
+        ys = apply_shaper(ys, dt, imp)
+        added_s = imp[-1][0]
+
+    times = [i * dt for i in range(len(xs))]
     vx = [1e3 * (xs[i + 1] - xs[i]) / dt for i in range(len(xs) - 1)] + [0.0]
     vy = [1e3 * (ys[i + 1] - ys[i]) / dt for i in range(len(ys) - 1)] + [0.0]
     speeds = [math.hypot(a, b) for a, b in zip(vx, vy)]
@@ -307,6 +384,9 @@ def generate_trajectory(spec: Dict[str, Any], start_m: Tuple[float, float],
         'rows': len(times),
         'max_speed_mm_s': round(max(speeds), 1),
         'max_belt_mm_s': round(max(belts), 1),
+        'shaper': shaper,
+        'shaper_omega_rad_s': shaper_omega,
+        'shaper_added_s': round(added_s, 3),
         'max_accel_mm_s2': round(max(accels), 0),
         'x_range_m': [round(min(xs), 4), round(max(xs), 4)],
         'y_range_m': [round(min(ys), 4), round(max(ys), 4)],
@@ -565,3 +645,120 @@ def classify_setup(ctrl: Dict[str, Any], enc: Dict[str, Any]) -> Dict[str, str]:
     if abs(rate - 200) < 1 and baud == 921600 and par and enc_rate == 200.0:
         return {'name': 'Fast setup', 'kind': 'fast', 'detail': detail}
     return {'name': 'Custom setup', 'kind': 'custom', 'detail': detail}
+
+
+# ---------------------------------------------------------------------------
+# Planned-versus-actual path of a go-to move or a generated shape
+# ---------------------------------------------------------------------------
+
+def _point_segment_distance(px: float, py: float, ax: float, ay: float,
+                            bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    den = dx * dx + dy * dy
+    if den <= 0.0:
+        return math.hypot(px - ax, py - ay)
+    u = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / den))
+    return math.hypot(px - (ax + u * dx), py - (ay + u * dy))
+
+
+def path_deviation_m(planned: List[Tuple[float, float]],
+                     actual: List[Tuple[float, float]]) -> List[float]:
+    """Distance from each actual point to the planned polyline."""
+    if not planned:
+        return []
+    segs = list(zip(planned[:-1], planned[1:])) or [(planned[0], planned[0])]
+    out = []
+    for px, py in actual:
+        out.append(min(_point_segment_distance(px, py, a[0], a[1], b[0], b[1])
+                       for a, b in segs))
+    return out
+
+
+class PathRecorder:
+    """Records the cart path during one move and compares it with the plan.
+
+    The dashboard starts it when a go-to or shape begins, feeds it every
+    /gantry/state sample, and finishes it when the motion ends. The last
+    result (planned and actual points, off-path and final error) stays
+    available for the map overlay.
+    """
+
+    MAX_SAMPLES = 60000
+    MAX_PLOT_POINTS = 600
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = False
+        self._kind = ''
+        self._planned: List[Tuple[float, float]] = []
+        self._actual: List[Tuple[float, float, float]] = []
+        self._t0 = 0.0
+        self._result: Optional[Dict[str, Any]] = None
+        self._seq = 0
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def start(self, kind: str, planned: List[Tuple[float, float]], now: float) -> None:
+        with self._lock:
+            self._active = True
+            self._kind = kind
+            self._planned = [(float(x), float(y)) for x, y in planned]
+            self._actual = []
+            self._t0 = now
+
+    def add(self, now: float, x: float, y: float) -> None:
+        if not self._active:
+            return
+        with self._lock:
+            if self._active and len(self._actual) < self.MAX_SAMPLES:
+                self._actual.append((now - self._t0, float(x), float(y)))
+
+    def finish(self, note: str = '') -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if not self._active:
+                return self._result
+            self._active = False
+            actual = list(self._actual)
+            planned = list(self._planned)
+            kind = self._kind
+        pts = [(x, y) for _, x, y in actual]
+        dev = path_deviation_m(planned, pts)
+        result: Dict[str, Any] = {
+            'kind': kind,
+            'note': note,
+            'samples': len(actual),
+            'duration_s': round(actual[-1][0], 2) if actual else 0.0,
+        }
+        if dev:
+            i_max = max(range(len(dev)), key=dev.__getitem__)
+            result['max_offpath_mm'] = round(1e3 * dev[i_max], 2)
+            result['max_offpath_at'] = [round(pts[i_max][0], 4), round(pts[i_max][1], 4)]
+            result['rms_offpath_mm'] = round(
+                1e3 * math.sqrt(sum(d * d for d in dev) / len(dev)), 2)
+        if pts and planned:
+            end = planned[-1]
+            result['final_error_mm'] = round(
+                1e3 * math.hypot(pts[-1][0] - end[0], pts[-1][1] - end[1]), 2)
+        step = max(1, len(pts) // self.MAX_PLOT_POINTS)
+        result['actual'] = [[round(x, 4), round(y, 4)] for x, y in pts[::step]]
+        if pts:
+            result['actual'].append([round(pts[-1][0], 4), round(pts[-1][1], 4)])
+        pstep = max(1, len(planned) // self.MAX_PLOT_POINTS)
+        result['planned'] = [[round(x, 4), round(y, 4)] for x, y in planned[::pstep]]
+        if planned:
+            result['planned'].append([round(planned[-1][0], 4), round(planned[-1][1], 4)])
+        with self._lock:
+            self._seq += 1
+            result['id'] = self._seq
+            self._result = result
+        return result
+
+    def result(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._result
+
+    def result_id(self) -> int:
+        with self._lock:
+            return self._seq

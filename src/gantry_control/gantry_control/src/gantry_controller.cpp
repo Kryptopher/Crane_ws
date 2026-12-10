@@ -3262,23 +3262,31 @@ void GantryController::apply_mission_move_limits(double vx_ms, double vy_ms)
     return;
   }
 
+  // (vx, vy) is the move's peak velocity along the straight line to the
+  // target. Each motor gets its own share of it: in this H-frame motor A
+  // travels -dx-dy and B -dx+dy, so their distances differ. With equal
+  // limits (as before 2026-12-10) the motor with less to travel finished
+  // first and the cart followed a dog-leg. Scaling both the velocity and the
+  // acceleration limit by each motor's share makes the two trapezoids scaled
+  // copies: both motors start and finish together and the cart moves in a
+  // straight line. The small floors only make a near-idle motor finish early,
+  // which bends the path by at most its own (tiny) travel.
   double rpm_a = 0.0;
   double rpm_b = 0.0;
   inverse_velocity(vx_ms, vy_ms, rpm_a, rpm_b);
-  const double vel_lim =
-    std::clamp(std::max(std::abs(rpm_a), std::abs(rpm_b)), 20.0, MAX_MOTOR_RPM);
+  const double speed = std::hypot(vx_ms, vy_ms);
+  const double acc_per_vel = speed > 1e-9 ? mission_move_accel_ms2_ / speed : 0.0;
 
-  double acc_a = 0.0;
-  double acc_b = 0.0;
-  inverse_velocity(mission_move_accel_ms2_, mission_move_accel_ms2_, acc_a, acc_b);
-  const double acc_lim =
-    std::clamp(std::max(std::abs(acc_a), std::abs(acc_b)), 100.0, MAX_ACCEL_RPM_S);
+  const double vel_a = std::clamp(std::abs(rpm_a), 1.0, MAX_MOTOR_RPM);
+  const double vel_b = std::clamp(std::abs(rpm_b), 1.0, MAX_MOTOR_RPM);
+  const double acc_a = std::clamp(std::abs(rpm_a) * acc_per_vel, 10.0, MAX_ACCEL_RPM_S);
+  const double acc_b = std::clamp(std::abs(rpm_b) * acc_per_vel, 10.0, MAX_ACCEL_RPM_S);
 
   try {
-    node_a_->Motion.VelLimit = vel_lim;
-    node_b_->Motion.VelLimit = vel_lim;
-    node_a_->Motion.AccLimit = acc_lim;
-    node_b_->Motion.AccLimit = acc_lim;
+    node_a_->Motion.VelLimit = vel_a;
+    node_b_->Motion.VelLimit = vel_b;
+    node_a_->Motion.AccLimit = acc_a;
+    node_b_->Motion.AccLimit = acc_b;
   } catch (...) {
     error_count_++;
   }

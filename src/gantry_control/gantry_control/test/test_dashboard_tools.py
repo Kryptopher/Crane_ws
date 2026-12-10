@@ -150,3 +150,58 @@ def test_belt_speed_limit_depends_on_direction():
     assert along_x.stats['max_speed_mm_s'] > 400.0
     assert not any('belt' in p for p in along_x.problems)
     assert any('belt' in p for p in diagonal.problems)
+
+
+def _residual_amplitude(impulses, omega):
+    # Undamped pendulum response to the impulse train: |sum A e^{i w t}|.
+    re = sum(a * math.cos(omega * t) for t, a in impulses)
+    im = sum(a * math.sin(omega * t) for t, a in impulses)
+    return math.hypot(re, im)
+
+
+@pytest.mark.parametrize('name', ['zv', 'zvd', 'ei'])
+def test_shapers_cancel_the_design_frequency(name):
+    w = dt.default_shaper_omega(0.9)
+    imp = dt.shaper_impulses(name, w)
+    assert abs(sum(a for _, a in imp) - 1.0) < 1e-12
+    limit = 0.06 if name == 'ei' else 1e-9
+    assert _residual_amplitude(imp, w) <= limit
+    # ZVD and EI tolerate a 10% frequency error far better than ZV.
+    if name != 'zv':
+        assert _residual_amplitude(imp, 1.1 * w) < 0.5 * _residual_amplitude(
+            dt.shaper_impulses('zv', w), 1.1 * w)
+
+
+def test_shaped_shape_keeps_its_end_and_takes_longer():
+    spec = {'shape': 'circle', 'radius_mm': 80, 'period_s': 6, 'cycles': 1, 'ramp_s': 1.0}
+    plain = dt.generate_trajectory(spec, (0.5, 0.5), workspace_m=1.1)
+    shaped = dt.generate_trajectory(
+        dict(spec, shaper='zvd', shaper_omega_rad_s=dt.default_shaper_omega(0.9)),
+        (0.5, 0.5), workspace_m=1.1)
+    assert shaped.ok
+    added = shaped.stats['shaper_added_s']
+    assert abs(added - 2 * math.pi / dt.default_shaper_omega(0.9)) < 0.02
+    assert abs(shaped.stats['duration_s'] - plain.stats['duration_s'] - added) < 0.02
+    assert abs(shaped.x_m[-1] - plain.x_m[-1]) < 1e-9
+    assert abs(shaped.y_m[-1] - plain.y_m[-1]) < 1e-9
+
+
+def test_path_recorder_measures_dogleg():
+    rec = dt.PathRecorder()
+    rec.start('goto', [(0.0, 0.0), (0.4, 0.2)], now=0.0)
+    # Dog-leg: X first, then Y (what unequal motor finishes produce).
+    for i in range(41):
+        rec.add(i * 0.05, 0.01 * i, 0.0)
+    for i in range(1, 21):
+        rec.add(2.0 + i * 0.05, 0.4, 0.01 * i)
+    r = rec.finish()
+    assert not rec.active
+    # Farthest point from the straight line is the corner (0.4, 0).
+    expect = 0.4 * 0.2 / math.hypot(0.4, 0.2)
+    assert abs(r['max_offpath_mm'] - 1e3 * expect) < 0.5
+    assert r['final_error_mm'] < 1e-6
+    straight = dt.PathRecorder()
+    straight.start('goto', [(0.0, 0.0), (0.4, 0.2)], now=0.0)
+    for i in range(41):
+        straight.add(i * 0.05, 0.01 * i, 0.005 * i)
+    assert straight.finish()['max_offpath_mm'] < 1e-6
